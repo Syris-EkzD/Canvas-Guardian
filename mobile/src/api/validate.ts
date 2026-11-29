@@ -13,16 +13,16 @@ const exact = (x: Record<string, unknown>, keys: string[]) => Object.keys(x).len
 const integer = (x: unknown, low: number, high: number): x is number => typeof x === 'number' && Number.isInteger(x) && x >= low && x <= high;
 const nonempty = (x: unknown): x is string => typeof x === 'string' && x.trim().length > 0;
 const iso = (x: unknown): x is string => typeof x === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(x) && Number.isFinite(Date.parse(x)) && new Date(x).toISOString() === x;
-const id = (x: unknown): x is string => typeof x === 'string' && /^[1-9]\d*$/.test(x);
+const id = (x: unknown): x is string => typeof x === 'string' && /^[1-9]\d{0,63}$/.test(x);
 const protocol = (): never => { throw new DemoError('PROTOCOL'); };
 const codes: Record<number, string[]> = {
   400: ['INVALID_QUERY','INVALID_REQUEST'], 401: ['UNAUTHENTICATED'], 403: ['FORBIDDEN'],
   404: ['NOT_FOUND'], 405: ['METHOD_NOT_ALLOWED'], 409: ['VIEW_CHANGED'],
   429: ['RATE_LIMITED'], 500: ['INTERNAL_ERROR'], 502: ['UPSTREAM_INVALID','UPSTREAM_FAILED'],
-  503: ['SERVICE_UNAVAILABLE','ACCOUNT_UNVERIFIED'], 504: ['UPSTREAM_TIMEOUT'],
+  503: ['SERVICE_UNAVAILABLE','ACCOUNT_UNVERIFIED','SNAPSHOT_UNAVAILABLE'], 504: ['UPSTREAM_TIMEOUT'],
 };
-function body(result: Result): Record<string, unknown> {
-  if (result.status !== 200) {
+export function responseBody(result: Result, expectedStatus = 200): Record<string, unknown> {
+  if (result.status !== expectedStatus) {
     if (result.status === 408 || result.status === 431) throw new DemoError('PROTOCOL');
     const b = result.body;
     if (record(b) && exact(b, ['error']) && record(b.error) &&
@@ -39,21 +39,25 @@ function body(result: Result): Record<string, unknown> {
     return protocol();
   }
   if (!record(result.body)) return protocol();
-  if (result.body.accountId !== ACCOUNT) throw new DemoError('ACCOUNT_MISMATCH');
   return result.body;
 }
-function safeUrl(x: unknown, course: string, assignment: string): boolean {
-  // The demo origin is fixed; no URL is opened.
-  return x === null || x === 'https://canvas.example.edu/courses/' + course + '/assignments/' + assignment;
+function body(result: Result, accountId: string) {
+  const b=responseBody(result);
+  if (b.accountId !== accountId) throw new DemoError('ACCOUNT_MISMATCH');
+  return b;
 }
-export function validatePage(result: Result, query: Query): ActivityPage {
-  const b = body(result);
+function safeUrl(x: unknown, course: string, assignment: string, origins: readonly string[]): boolean {
+  return x === null || origins.some(origin=>x===origin+'/courses/'+course+'/assignments/'+assignment);
+}
+export function validatePage(result: Result, query: Query, accountId = ACCOUNT, origins: readonly string[] = ['https://canvas.example.edu']): ActivityPage {
+  const b = body(result,accountId);
   if (!exact(b,['accountId','view','timezone','evaluatedAt','freshness','page','items']) ||
       b.view !== query.view || b.timezone !== 'Asia/Manila' || !iso(b.evaluatedAt)) return protocol();
   const f = b.freshness, p = b.page, items = b.items;
   if (!record(f) || !exact(f,['source','fetchedAt','ageSeconds','maxAgeSeconds','state']) ||
       f.source !== 'canvas' || !iso(f.fetchedAt) || Date.parse(f.fetchedAt) > Date.parse(b.evaluatedAt) ||
-      !integer(f.ageSeconds,0,60) || f.maxAgeSeconds !== 60 || (f.state !== 'fresh' && f.state !== 'cached')) return protocol();
+      !integer(f.ageSeconds,0,60) || f.maxAgeSeconds !== 60 || (f.state !== 'fresh' && f.state !== 'cached') ||
+      (accountId!==ACCOUNT && (f.state!=='cached'||f.ageSeconds>=60||f.ageSeconds!==Math.floor((Date.parse(b.evaluatedAt)-Date.parse(f.fetchedAt))/1000)))) return protocol();
   if (!record(p) || !exact(p,['limit','offset','total','nextOffset','revision']) ||
       !integer(p.limit,1,100) || p.limit !== query.limit || !integer(p.offset,0,10000) || p.offset !== query.offset ||
       !integer(p.total,0,10000) || typeof p.revision !== 'string' || !/^[a-f0-9]{64}$/.test(p.revision) ||
@@ -65,15 +69,15 @@ export function validatePage(result: Result, query: Query): ActivityPage {
     if (!record(a) || !exact(a,['key','courseId','assignmentId','courseName','title','dueAt','canvasUrl','guardianStatus','submitted']) ||
         !id(a.courseId) || !id(a.assignmentId) || a.key !== a.courseId + ':' + a.assignmentId ||
         !nonempty(a.courseName) || !nonempty(a.title) || (a.dueAt !== null && !iso(a.dueAt)) ||
-        !safeUrl(a.canvasUrl,a.courseId,a.assignmentId) || a.submitted !== false ||
+        !safeUrl(a.canvasUrl,a.courseId,a.assignmentId,origins) || a.submitted !== false ||
         (query.view === 'saved' ? (a.guardianStatus !== 'dismissed' && a.guardianStatus !== 'completed_offline') : a.guardianStatus !== 'pending') ||
         keys.has(a.key as string)) return protocol();
     keys.add(a.key as string);
   }
   return b as unknown as ActivityPage;
 }
-export function validateStatus(result: Result): Status {
-  const b = body(result);
+export function validateStatus(result: Result, accountId = ACCOUNT): Status {
+  const b = body(result,accountId);
   if (!exact(b,['accountId','timezone','monitoring','calendarSyncEnabled','scheduleConfiguredMinutes','runtimeHealth']) ||
       b.timezone !== 'Asia/Manila' || (b.monitoring !== 'running' && b.monitoring !== 'paused' && b.monitoring !== 'stopped') ||
       typeof b.calendarSyncEnabled !== 'boolean' || b.scheduleConfiguredMinutes !== 10 || b.runtimeHealth !== 'unverified') return protocol();

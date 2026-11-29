@@ -9,3 +9,5 @@ Reuse existing UI, validated DTOs and store. Demo remains explicit, no fallback 
 
 ## Evidence boundary
 This is the pinned intended contract, not proof of implementation. Exact-head backend and mobile CI, synthetic loopback/SQLite and mocked native adapters required; native install, TLS/redirect device probe, persistence, actual institution/provider, public ingress, MFA, backup, #17–#20 and release remain gated.
+
+P3 adds metadata-only GET /v1/account fields: bindingRevision, canvasOrigin (verified reserved identity, or null), oauthAttempt {state,expiresAt}. This exposes no state token, session identity, provider credential or raw callback error. The current P2 authorization still determines eligibility; metadata is not a freshness proof.
