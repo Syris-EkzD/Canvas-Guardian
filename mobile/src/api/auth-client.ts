@@ -193,7 +193,7 @@ function createClient(origin:string,transport:Transport,now:()=>number,storage:S
     return b;
   }
   return {origin,academic,login,redeem,logout,clear,checkAccount,institutions,begin,action,renew,
-    getAccount:()=>account,sessionValid:()=>{const s=storage.get();return !!s&&Date.parse(s.accessExpiresAt)>now()&&Date.parse(s.refreshExpiresAt)>now();},
+    getAccount:()=>account,hasSession:()=>!!storage.get(),sessionValid:()=>{const s=storage.get();return !!s&&Date.parse(s.accessExpiresAt)>now()&&Date.parse(s.refreshExpiresAt)>now();},
     subscribe:(fn:()=>void)=>{listeners.add(fn);return ()=>{listeners.delete(fn);};}};
 }
 export type AuthClient=ReturnType<typeof createClient>;

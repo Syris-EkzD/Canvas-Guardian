@@ -602,7 +602,7 @@ test("P3 stored activity reads isolate accounts and generations, never fetch pro
   const f=await fixture(t),a=f.sa.accessToken,b=f.sb.accessToken;
   const read=(token,q="view=pending")=>f.req("/v1/activities?"+q,{token});
   assert.equal((await read(a)).status,503);
-  await f.connect(a,"901","P3 A");await f.connect(b,"902","P3 B");
+  await f.connect(a,"901","P3-A");await f.connect(b,"902","P3-B");
   assert.equal((await read(a)).status,503);
   for(const token of [a,b])assert.equal((await f.post("/v1/canvas/sync",token)).status,200);
   const count=f.p.calls.length;
@@ -610,7 +610,7 @@ test("P3 stored activity reads isolate accounts and generations, never fetch pro
   assert.equal(ar.status,200);assert.equal(br.status,200);
   assert.equal(ar.body.accountId,f.a.accountId);assert.equal(br.body.accountId,f.b.accountId);
   assert.equal(ar.body.items[0].key,"42:101");assert.equal(br.body.items[0].key,"42:101");
-  assert.equal(ar.body.items[0].title,"P3 A");assert.equal(br.body.items[0].title,"P3 B");
+  assert.equal(ar.body.items[0].title,"P3-A");assert.equal(br.body.items[0].title,"P3-B");
   assert.notEqual(ar.body.page.revision,br.body.page.revision);
   assert.deepEqual(ar.body.freshness,{source:"canvas",fetchedAt:new Date(f.clock.at).toISOString(),ageSeconds:0,maxAgeSeconds:60,state:"cached"});
   assert.equal((await read(a,"view=week")).body.items.length,1);

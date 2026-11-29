@@ -12,7 +12,13 @@ const lockedCodes = ['UNAUTHENTICATED','FORBIDDEN','ACCOUNT_UNVERIFIED','ACCOUNT
 const asError = (error: unknown) => error instanceof DemoError ? error : new DemoError('PROTOCOL');
 const day = (iso: string) => new Date(Date.parse(iso) + 8*3600000).toISOString().slice(0,10);
 
-export function createStore(initialClient?: FixtureClient) {
+export type AuthStorePolicy={accountId:string;origin:string;now:()=>number;sessionValid:()=>boolean;onLock:(error:DemoError)=>void};
+const RETENTION=5*60_000;
+export function createStore(initialClient?: FixtureClient, policy?:AuthStorePolicy) {
+  const now=policy?.now??Date.now;
+  const parsePage=(result:Awaited<ReturnType<FixtureClient['activities']>>,query:Parameters<FixtureClient['activities']>[0])=>
+    validatePage(result,query,policy?.accountId,policy?[policy.origin]:undefined);
+  const parseStatus=(result:Awaited<ReturnType<FixtureClient['status']>>)=>validateStatus(result,policy?.accountId);
   let state: State = {scenario:'normal',views:initialViews(),status:{busy:false,stale:false},retryUntil:0};
   let client = initialClient ?? createFixtureClient();
   let epoch = 0, statusRequest = 0;
@@ -27,10 +33,15 @@ export function createStore(initialClient?: FixtureClient) {
     // Cancel publication, not validated visible data. Only successful full loads update complete.
     if (old.busy) put(view,{...old,busy:false});
   }
+  function clear() {
+    epoch++;clearTimeout(retryTimer);
+    set({...state,views:initialViews(),status:{busy:false,stale:false},locked:undefined,retryUntil:0});
+  }
   function lock(error: DemoError) {
     epoch++;
     clearTimeout(retryTimer);
     set({...state,views:initialViews(),status:{busy:false,stale:false},locked:error,retryUntil:0});
+    policy?.onLock(error);
   }
   function throttle(error: DemoError) {
     if (!error.retryAfter) return;
@@ -40,6 +51,7 @@ export function createStore(initialClient?: FixtureClient) {
     retryTimer = setTimeout(() => set({...state,retryUntil:0}),Math.max(0,retryUntil-Date.now()));
   }
   function setScenario(scenario: Scenario, replacement?: FixtureClient) {
+    if(policy)throw new DemoError('FORBIDDEN');
     epoch++; clearTimeout(retryTimer);
     client = replacement ?? createFixtureClient(scenario);
     // Explicit demo reset is the only way out of a simulated authorization lock.
@@ -52,6 +64,7 @@ export function createStore(initialClient?: FixtureClient) {
       locked:reset?undefined:state.locked,retryUntil:0});
   }
   async function load(view: View, more = false, limitOverride?: number) {
+    tick();
     const old = state.views[view];
     if (state.locked || state.retryUntil > Date.now() || old.busy) return;
     const previous = more ? old.snapshot : undefined;
@@ -66,7 +79,7 @@ export function createStore(initialClient?: FixtureClient) {
       let prefix = previous;
       let page: ActivityPage;
       try {
-        page = validatePage(await client.activities({view,limit,offset,revision}),{view,limit,offset,revision});
+        page = parsePage(await client.activities({view,limit,offset,revision}),{view,limit,offset,revision});
       } catch (error) {
         if (!valid()) {
           const e = asError(error);
@@ -77,7 +90,7 @@ export function createStore(initialClient?: FixtureClient) {
         // Discard partial prefix, restart once at zero; a second failure is surfaced.
         prefix = undefined; offset = 0; revision = undefined;
         put(view,{snapshot:old.complete,complete:old.complete,busy:true,stale:!!old.complete});
-        page = validatePage(await client.activities({view,limit,offset}),{view,limit,offset});
+        page = parsePage(await client.activities({view,limit,offset}),{view,limit,offset});
       }
       if (!valid()) return;
       if (prefix) {
@@ -89,14 +102,21 @@ export function createStore(initialClient?: FixtureClient) {
         page = {...page,items:[...p.items,...page.items],freshness:Date.parse(p.freshness.fetchedAt)<=Date.parse(page.freshness.fetchedAt)?p.freshness:page.freshness};
       }
       if (page.page.nextOffset === null && page.items.length !== page.page.total) throw new DemoError('PROTOCOL');
-      const snapshot = {data:page,retrievedAt:Date.now()};
+      const snapshot = {data:page,retrievedAt:now()};
       put(view,{snapshot,complete:page.page.nextOffset===null?snapshot:old.complete,busy:false,stale:false});
     } catch (error) {
       const e = asError(error);
       if (generation === epoch && lockedCodes.includes(e.code)) { lock(e); return; }
       if (!valid()) return;
+      if(policy&&e.code!=='OFFLINE'){
+        if(['SNAPSHOT_UNAVAILABLE','ACCOUNT_UNVERIFIED','UPSTREAM_FAILED','UPSTREAM_INVALID','UPSTREAM_TIMEOUT','SERVICE_UNAVAILABLE','PROTOCOL'].includes(e.code)){
+          clear();put(view,{busy:false,stale:false,error:e});return;
+        }
+        throttle(e);put(view,{busy:false,stale:false,error:e});return;
+      }
       throttle(e);
-      put(view,{snapshot:old.complete,complete:old.complete,busy:false,stale:!!old.complete,error:e});
+      const complete=policy&&(!policy.sessionValid()||!old.complete||now()-old.complete.retrievedAt>=RETENTION)?undefined:old.complete;
+      put(view,{snapshot:complete,complete,busy:false,stale:!!complete,error:e});
     }
   }
   async function loadStatus() {
@@ -105,16 +125,36 @@ export function createStore(initialClient?: FixtureClient) {
     const valid = () => generation === epoch && ticket === statusRequest;
     set({...state,status:{...old,busy:true,stale:!!old.data,error:undefined}});
     try {
-      const data = validateStatus(await client.status());
+      const data = parseStatus(await client.status());
       if (valid()) set({...state,status:{data,busy:false,stale:false}});
     } catch (error) {
       if (!valid()) return;
       const e = asError(error);
       if (lockedCodes.includes(e.code)) { lock(e); return; }
+      if(policy&&e.code!=='OFFLINE'){
+        if(['SNAPSHOT_UNAVAILABLE','UPSTREAM_FAILED','UPSTREAM_INVALID','SERVICE_UNAVAILABLE','PROTOCOL'].includes(e.code))clear();
+        throttle(e);set({...state,status:{busy:false,stale:false,error:e}});return;
+      }
       throttle(e);
-      set({...state,status:{data:old.data,busy:false,stale:!!old.data,error:e}});
+      const data=policy&&!policy.sessionValid()?undefined:old.data;
+      set({...state,status:{data,busy:false,stale:!!data,error:e}});
     }
   }
-  return {getState:()=>state,subscribe:(fn:()=>void)=>{listeners.add(fn);return ()=>{listeners.delete(fn);};},load,loadStatus,cancel,setScenario};
+  function tick(){
+    if(!policy)return;
+    if(!policy.sessionValid()){
+      if(views.some(v=>state.views[v].snapshot||state.views[v].complete)||state.status.data)clear();
+      return;
+    }
+    let changed=false;const next={...state.views};
+    for(const view of views){const old=next[view],snap=old.snapshot,complete=old.complete;
+      const elapsed=(s:Snapshot)=>now()-s.retrievedAt;
+      const expired=(s:Snapshot)=>elapsed(s)>=RETENTION||elapsed(s)<0;
+      if((snap&&expired(snap))||(complete&&expired(complete))){next[view]={...old,snapshot:snap&&!expired(snap)?snap:undefined,complete:complete&&!expired(complete)?complete:undefined,stale:!!snap&&!expired(snap)};changed=true;}
+      else if(snap&&!old.stale&&snap.data.freshness.ageSeconds*1000+elapsed(snap)>=60000){next[view]={...old,stale:true};changed=true;}
+    }
+    if(changed)set({...state,views:next});
+  }
+  return {clear,tick,getState:()=>state,subscribe:(fn:()=>void)=>{listeners.add(fn);return ()=>{listeners.delete(fn);};},load,loadStatus,cancel,setScenario};
 }
 export const demo = createStore();
