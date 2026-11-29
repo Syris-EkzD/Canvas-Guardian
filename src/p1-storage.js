@@ -125,14 +125,17 @@ function accountAcademic(root,row,checkBinding) {
       return openAccount(root,row);
     }});
 }
-// Internal fresh schema initializer for a separately verified binding; P1
-// invokes this only from its synthetic fixture, never from an HTTP handler.
+// Explicit initialization for a separately verified binding. P2 resumes a
+// previously committed account schema without reinitializing or replacing data.
 function initializeBoundAccount(root,row,now) {
   const binding = bindingFor(root,row);
   const db = openAccount(root,row,false);
   try {
     db.transaction(() => {
       const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all();
+      if(tables.some(t=>t.name==="guardian_schema_migrations")) {
+        verifySchema(db,binding);integrity(db);return;
+      }
       if (tables.length !== 1 || tables[0].name !== "p1_identity") unavailable();
       initializeAcademicSchema(db,binding,now);
       // No monitoring or integration consent exists for a new account.

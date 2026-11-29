@@ -164,7 +164,8 @@ function createP2Lifecycle({db,root,now,tx,assertPrincipal,assertFamily,account,
     return {...a,connection_status:"verified",binding_id:b.binding_id,canvas_origin:b.origin,
       canvas_profile_id:x.staged_profile,binding_revision:x.expected_revision+1};
   }
-  function publishStaged(x) {
+  function publishStaged(x,accessFence=()=>{}) {
+    accessFence();
     let {a,b,c,x:latest}=checkedAttempt(x,"staged");
     if(!b||b.profile_id!==latest.staged_profile||b.origin!==c.origin||latest.staged_expires<=now())fail("ACCOUNT_UNVERIFIED");
     const meta=oauthMeta(a,latest.staged_id,latest.expected_revision+1);
@@ -173,6 +174,7 @@ function createP2Lifecycle({db,root,now,tx,assertPrincipal,assertFamily,account,
     initializeBoundAccount(root,stagedRow(a,b,latest),now);
     afterStorage(a.account_id);
     return tx(()=>{
+      accessFence();
       const current=checkedAttempt(x,"staged");a=current.a;b=current.b;latest=current.x;
       if(!b||b.profile_id!==latest.staged_profile||latest.staged_expires<=now())fail("ACCOUNT_UNVERIFIED");
       const old=b.credential_id?oauthMeta(a,b.credential_id,b.credential_revision):null;
@@ -229,7 +231,7 @@ function createP2Lifecycle({db,root,now,tx,assertPrincipal,assertFamily,account,
   function resume(principal) {
     const a=assertPrincipal(principal,"connection:manage:self"),x=attempt(a.account_id);
     if(!x||x.status!=="staged"||x.session_id!==principal.sessionId||x.device_id!==principal.deviceId)fail("INVALID_REQUEST");
-    return publishStaged(x);
+    return publishStaged(x,()=>assertPrincipal(principal,"connection:manage:self"));
   }
   function cancel(principal) {
     return tx(()=>{

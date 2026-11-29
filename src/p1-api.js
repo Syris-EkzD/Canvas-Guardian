@@ -13,7 +13,28 @@ const routes = {
   "/v1/auth/revoke-device": ["POST",["deviceId"]],
   "/v1/account": ["GET",[]],
 };
+const canvasRoutes={
+  "/v1/canvas/institutions":["GET",[]],
+  "/v1/canvas/oauth/start":["POST",["institutionId"]],
+  "/v1/canvas/oauth/cancel":["POST",[]],
+  "/v1/canvas/oauth/resume":["POST",[]],
+  "/v1/canvas/refresh":["POST",[]],
+  "/v1/canvas/disconnect":["POST",[]],
+  "/v1/canvas/sync":["POST",[]],
+  "/v1/canvas/oauth/callback":["GET",[]]
+};
+const callbackRoute="/v1/canvas/oauth/callback";
+function callbackParams(target) {
+  if(typeof target!=="string"||target.length>12288||!target.startsWith(callbackRoute+"?")||target.includes("#"))fail("INVALID_REQUEST");
+  const raw=target.slice(callbackRoute.length+1);
+  if(!raw||/%(?![0-9a-f]{2})/i.test(raw))fail("INVALID_REQUEST");
+  const p=new URLSearchParams(raw),fields=[...p.keys()];
+  if(fields.length!==2||new Set(fields).size!==2||!p.has("state")||
+    !(p.has("code")||p.has("error")))fail("INVALID_REQUEST");
+  return Object.fromEntries(p);
+}
 function createP1Api({registry,now=Date.now,monotonic=()=>performance.now()}) {
+  const activeRoutes=registry.canvas?{...routes,...canvasRoutes}:routes;
   // This slice has no upstream transport, so it never reports a fresh live
   // generation. Older or unsuccessful snapshots fail closed until P2.
   function resolveService(principal) {
@@ -78,20 +99,22 @@ function createP1Api({registry,now=Date.now,monotonic=()=>performance.now()}) {
     return data;
   }
   async function authRoute(req,res,route) {
-    const requestId=randomUUID(), [method,fields]=routes[route];
+    const requestId=randomUUID(), [method,fields]=activeRoutes[route];
     try{
       budget();
       if(req.method!==method)fail("METHOD_NOT_ALLOWED");
       if(Object.values(req.headersDistinct).some(values=>values.length!==1)||
         req.headers["transfer-encoding"]!==undefined||req.headers.expect!==undefined)fail("INVALID_REQUEST");
-      let actor;
-      if(route==="/v1/account")actor=principal(req,"connection:manage:self");
-      if(route==="/v1/auth/logout"||route==="/v1/auth/revoke-device")actor=principal(req,"session:manage:self");
+      let actor,scope;
+      if(route==="/v1/account"||route.startsWith("/v1/canvas/")&&route!==callbackRoute)
+        scope=route==="/v1/canvas/sync"?"academic:read":"connection:manage:self";
+      if(route==="/v1/auth/logout"||route==="/v1/auth/revoke-device")scope="session:manage:self";
+      if(scope)actor=principal(req,scope);
       const data=await body(req,fields);
       // Body receipt can yield to refresh/revocation. Revalidate the exact
       // presented token, not merely the session ID, before any effect/read.
       if(actor) {
-        const latest=principal(req,route==="/v1/account"?"connection:manage:self":"session:manage:self");
+        const latest=principal(req,scope);
         if (["userId","accountId","deviceId","sessionId","authVersion"].some(key=>latest[key]!==actor[key]))
           fail("UNAUTHENTICATED");
         actor=latest;
@@ -104,7 +127,16 @@ function createP1Api({registry,now=Date.now,monotonic=()=>performance.now()}) {
         case "/v1/auth/logout":registry.revokeDevice(actor,actor.deviceId);result={revoked:true};break;
         case "/v1/auth/revoke-device":registry.revokeDevice(actor,data.deviceId);result={revoked:true};break;
         case "/v1/account":result=registry.connection(actor);break;
+        case "/v1/canvas/institutions":result=registry.canvas.list(actor);break;
+        case "/v1/canvas/oauth/start":result=registry.canvas.start(actor,data.institutionId);break;
+        case "/v1/canvas/oauth/cancel":result=registry.canvas.cancel(actor);break;
+        case "/v1/canvas/oauth/resume":result=registry.canvas.resume(actor);break;
+        case "/v1/canvas/oauth/callback":result=await registry.canvas.callback(callbackParams(req.url));break;
+        case "/v1/canvas/refresh":result=await registry.canvas.refresh(actor);break;
+        case "/v1/canvas/disconnect":result=await registry.canvas.disconnect(actor);break;
+        case "/v1/canvas/sync":result=await registry.canvas.sync(actor);break;
       }
+      if(actor&&route.startsWith("/v1/canvas/"))registry.assertPrincipal(actor,scope);
       send(res,route==="/v1/auth/redeem"?201:200,result);
     }catch(error){
       const safe=error instanceof CoreError?error:new CoreError("INTERNAL_ERROR"), headers={};
@@ -115,7 +147,8 @@ function createP1Api({registry,now=Date.now,monotonic=()=>performance.now()}) {
     }
   }
   server.on("request",(req,res)=>{
-    if(Object.hasOwn(routes,req.url))void authRoute(req,res,req.url);
+    if(registry.canvas&&typeof req.url==="string"&&req.url.startsWith(callbackRoute+"?"))void authRoute(req,res,callbackRoute);
+    else if(Object.hasOwn(activeRoutes,req.url))void authRoute(req,res,req.url);
     else void core(req,res);
   });
   return server;
