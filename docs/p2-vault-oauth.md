@@ -148,16 +148,31 @@ scope before secret resolution. Matching account credential only, no global
 env token. Core loadSnapshot verifies actual profile and complete roster/
 assignments; Core academic publisher commits generation CAS in account DB.
 Recheck originating access lease, lifecycle and operation/credential/key
-revision before/after transport awaits and publication. Record failure without
-partial publication; 401/403/profile mismatch marks reauthorization. Central
-sync marker enabled only after account commit and matching credential revision;
-interruption before marker requires sync again (no cross-file atomicity claim).
+revision before/after transport awaits and publication. R1 durably clears
+the previous success marker to required before an admitted sync opens storage
+or decrypts credentials. Rejected scope, lease, metadata or concurrent requests
+do not invalidate it; accepted operations cannot write to a superseding
+binding. Central failure is committed under the same fence before best-effort
+account-local failure bookkeeping, including preflight storage/vault errors.
+401/403 or upstream profile mismatch marks reauthorization. A storage fault
+alone does not require reconnect. Core generation CAS preserves previous complete
+history. Central success is committed only after complete account publication
+and current credential/operation checks. Interruption between the commits
+leaves required; explicit recovery sync is necessary even after a prior success
+(no cross-file atomicity claim). No schema migration for R1.
 New connection/refresh requires full sync before academic reads. No historical
 snapshot as connected after disconnect/expiry/uncertainty. P1 conservative
 cache contract retained: successful complete generation <60s only, no stale
 fallback after partial/failed sync; prior complete history remains stored.
 Account metadata exposes required/success/failed/unavailable as last local
-sync marker, not a live freshness guarantee. CORE-2A DTO/pagination/revisions,
+sync marker, not a live freshness guarantee. R1 derives connected eligibility
+from the same approved catalog, verified binding and Developer Key/credential
+metadata checks used by read/sync/refresh. Drift yields reauthorization and
+unavailable; a success marker with mismatched binding revision yields required.
+No status-time storage probe, vault decryption or provider request. A restored
+catalog/key must be explicitly reauthorized when its revision differs. Reconnect
+may discard an exact prior owned credential; mismatched old metadata is left
+for trusted local orphan cleanup rather than deleting a potentially foreign row. CORE-2A DTO/pagination/revisions,
 published-only history and read-only status reused; no activities route until
 its strict live-refresh contract is adapted separately. Monitoring stopped
 and Calendar disabled for fresh accounts, no consent changes. No academic

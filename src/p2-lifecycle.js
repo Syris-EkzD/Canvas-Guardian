@@ -65,15 +65,21 @@ function createP2Lifecycle({db,root,now,tx,assertPrincipal,assertFamily,account,
     });
   }
   const oauthMeta=(a,id,revision)=>({owner:a.user_id+":"+a.account_id,id,type:"canvas-oauth",revision});
-  function connectionStatus(a) {
-    const b=binding(a.account_id);
+  function connectionStatus(a,b=binding(a.account_id)) {
     if(!b)return "unconnected";
-    if(b.status==="connected"&&b.expires_at<=now())return "auth_expired";
-    return b.status;
+    if(b.status!=="connected")return b.status;
+    // Metadata eligibility only: no account file open, vault decryption or
+    // provider request for status. Use the same checks as actual operations.
+    try{credentialContext(a,b);}catch(error){
+      if(error instanceof CoreError)return "reauthorization";
+      throw error;
+    }
+    return b.expires_at<=now()?"auth_expired":"connected";
   }
   function syncStatus(a) {
     const b=binding(a.account_id);
-    return !b||connectionStatus(a)!=="connected"?"unavailable":b.sync_status;
+    if(!b||connectionStatus(a,b)!=="connected")return "unavailable";
+    return b.sync_status==="success"&&b.synced_revision!==a.binding_revision?"required":b.sync_status;
   }
   function list(principal) {
     assertPrincipal(principal,"connection:manage:self");
@@ -188,7 +194,9 @@ function createP2Lifecycle({db,root,now,tx,assertPrincipal,assertFamily,account,
       db.prepare("UPDATE p2_bindings SET developer_id=?,developer_revision=?,credential_id=?,credential_revision=?,expires_at=?,status='connected',synced_revision=NULL,sync_status='required' WHERE account_id=?")
         .run(latest.developer_id,latest.developer_revision,latest.staged_id,latest.expected_revision+1,latest.staged_expires,a.account_id);
       db.prepare("UPDATE p2_attempts SET status='completed',staged_id=NULL,staged_profile=NULL,staged_expires=NULL WHERE account_id=?").run(a.account_id);
-      if(old)store.remove(old);
+      // A metadata-damaged old reference must not block verified reconnect.
+      // Discard only an exact owned record; an unmatched orphan is left alone.
+      if(old)store.discard(old);
       return {connectionStatus:"connected",syncRequired:true};
     });
   }
@@ -245,17 +253,26 @@ function createP2Lifecycle({db,root,now,tx,assertPrincipal,assertFamily,account,
       return {cancelled:true};
     });
   }
-  function current(principal,scope="academic:read",allowExpired=false) {
-    const a=assertPrincipal(principal,scope),b=binding(a.account_id);
-    if(!b||b.status!=="connected"||a.connection_status!=="verified"||a.binding_id!==b.binding_id||
+  function credentialContext(a,b) {
+    if(!b||b.account_id!==a.account_id||a.lifecycle!=="active"||a.storage_status!=="ready"||
+      a.connection_status!=="verified"||a.binding_id!==b.binding_id||
       a.canvas_origin!==b.origin||a.canvas_profile_id!==b.profile_id||a.binding_revision!==b.credential_revision||
-      !allowExpired&&b.expires_at<=now())fail("ACCOUNT_UNVERIFIED");
+      !Number.isSafeInteger(b.credential_revision)||b.credential_revision<1||
+      !Number.isSafeInteger(b.developer_revision)||b.developer_revision<1||
+      !Number.isSafeInteger(b.expires_at)||b.expires_at<1)fail("ACCOUNT_UNVERIFIED");
     const c=byOrigin(b.origin);
     if(c.developerId!==b.developer_id)fail("ACCOUNT_UNVERIFIED");
     keyMeta(c,b.developer_revision);
     const meta=oauthMeta(a,b.credential_id,b.credential_revision),record=credential(meta.id);
     if(!record||record.owner_scope!==meta.owner||record.type!==meta.type||record.revision!==meta.revision)fail("SERVICE_UNAVAILABLE");
     return {a,b,c,meta};
+  }
+  function current(principal,scope="academic:read",allowExpired=false) {
+    const a=assertPrincipal(principal,scope),b=binding(a.account_id);
+    if(!b||b.status!=="connected")fail("ACCOUNT_UNVERIFIED");
+    const context=credentialContext(a,b);
+    if(!allowExpired&&b.expires_at<=now())fail("ACCOUNT_UNVERIFIED");
+    return context;
   }
   function checkRead(principal) {
     const {a,b}=current(principal);
@@ -271,7 +288,7 @@ function createP2Lifecycle({db,root,now,tx,assertPrincipal,assertFamily,account,
       b.operation_revision!==captured.b.operation_revision||b.credential_id!==captured.b.credential_id||
       b.credential_revision!==captured.b.credential_revision||b.status!==status||
       status==="connected"&&b.expires_at<=now())fail("ACCOUNT_UNVERIFIED");
-    keyMeta(captured.c,b.developer_revision);
+    credentialContext(a,b);
     return a;
   }
   function secretFor(captured) {
@@ -284,37 +301,53 @@ function createP2Lifecycle({db,root,now,tx,assertPrincipal,assertFamily,account,
       openVerifiedState:write=>openAccount(root,captured.a,!write)});
   }
   async function sync(principal) {
-    const captured=current(principal),id=captured.a.account_id;
+    const actor=assertPrincipal(principal,"academic:read"),id=actor.account_id;
     if(syncing.has(id)||refreshing.has(id))fail("VIEW_CHANGED");
+    const captured=current(principal);
     syncing.add(id);
     const fence=()=>same(principal,captured,"connected","academic:read");
     try{
-      const academic=academicFor(captured,fence),generation=academic.capture();
-      const value=secretFor(captured),attemptedAt=new Date(now()).toISOString();
-      let authRejected=false;
-      const guarded=async(url,opts)=>{
-        const res=await fetchFor(captured.c,fence)(url,opts);
-        if(res.status===401||res.status===403)authRejected=true;
-        return res;
-      };
-      try {
-        const candidate=await createCoreCanvas({baseUrl:captured.c.origin,token:value.accessToken,
-          profileId:captured.b.profile_id,fetchImpl:guarded}).loadSnapshot();
+      // Invalidate a previous success DURABLY before opening the account
+      // DB or resolving a secret. Only this admitted, fenced operation may
+      // re-enable reads after complete publication. No cross-file atomicity.
+      tx(()=>{fence();db.prepare("UPDATE p2_bindings SET synced_revision=NULL,sync_status='required' WHERE account_id=?").run(id);});
+      let academic,generation,providerIdentityFailed=false,authRejected=false;
+      const attemptedAt=new Date(now()).toISOString();
+      try{
+        academic=academicFor(captured,fence);generation=academic.capture();
+        const value=secretFor(captured);
+        const guarded=async(url,opts)=>{
+          const res=await fetchFor(captured.c,fence)(url,opts);
+          if(res.status===401||res.status===403)authRejected=true;
+          return res;
+        };
+        let candidate;
+        try{
+          candidate=await createCoreCanvas({baseUrl:captured.c.origin,token:value.accessToken,
+            profileId:captured.b.profile_id,fetchImpl:guarded}).loadSnapshot();
+        }catch(error){
+          providerIdentityFailed=error.code==="ACCOUNT_UNVERIFIED";
+          throw error;
+        }
         fence();
         const next=academic.publish(generation,candidate,attemptedAt,new Date(now()).toISOString());
-        // The account DB is committed first. The central marker only enables
-        // reads after complete publication. A crash between commits requires sync again.
+        // The previous marker is already invalid. A crash between this
+        // account commit and the central success commit requires sync again.
         tx(()=>{fence();db.prepare("UPDATE p2_bindings SET synced_revision=?,sync_status='success' WHERE account_id=?")
           .run(captured.a.binding_revision,id);});
         return {generation:next,syncStatus:"success"};
       }catch(error){
-        fence();
-        academic.recordFailure(generation,attemptedAt,error.code||"UPSTREAM_FAILED");
-        tx(()=>{
+        // Rejected/obsolete authority must not alter a superseding binding.
+        // Record central failure first, even if the academic DB is unreadable.
+        tx(()=>{fence();db.prepare("UPDATE p2_bindings SET synced_revision=NULL,sync_status='failed' WHERE account_id=?").run(id);});
+        if(academic&&generation!==undefined){
+          // Best effort account-local diagnostic. It cannot reopen the
+          // central read gate or overwrite a newer generation (Core CAS).
+          try{academic.recordFailure(generation,attemptedAt,error.code||"UPSTREAM_FAILED");}catch{}
+        }
+        if(authRejected||providerIdentityFailed)tx(()=>{
           fence();
-          db.prepare("UPDATE p2_bindings SET synced_revision=NULL,sync_status='failed' WHERE account_id=?").run(id);
-          if(authRejected||error.code==="ACCOUNT_UNVERIFIED")
-            db.prepare("UPDATE p2_bindings SET status='reauthorization',operation_revision=operation_revision+1 WHERE account_id=?").run(id);
+          db.prepare("UPDATE p2_bindings SET status='reauthorization',operation_revision=operation_revision+1 WHERE account_id=?").run(id);
         });
         throw error instanceof CoreError?error:new CoreError("UPSTREAM_FAILED");
       }

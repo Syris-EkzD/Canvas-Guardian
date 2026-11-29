@@ -546,12 +546,54 @@ test("R1-B: status and read/refresh eligibility agree on key drift and missing m
   const id=f.state(f.a.accountId).credential_id;
   f.local(d=>d.prepare("UPDATE p2_credentials SET owner_scope='wrong-scope' WHERE id=?").run(id));
   await denied();
-  // Restore metadata for the original candidate reproduction, then reconnect.
-  f.local(d=>d.prepare("UPDATE p2_credentials SET owner_scope=? WHERE id=?").run(f.a.userId+":"+f.a.accountId,id));
+  // Reconnect safely replaces the damaged reference without deleting an
+  // unmatched row that could belong to another scope.
   await f.connect(a,"71","A-restored");assert.equal((await f.post("/v1/canvas/sync",a)).status,200);
+  assert.equal(f.local(d=>d.prepare("SELECT owner_scope FROM p2_credentials WHERE id=?").get(id).owner_scope),"wrong-scope");
   await f.reopen(async()=>{},{institutions:[institutions[1]]});await denied();
   await f.reopen(async()=>{},{institutions});
   assert.deepEqual(observed,Array(4).fill(["reauthorization","unavailable"]));
   await f.connect(a,"71","A-final");assert.equal((await f.post("/v1/canvas/sync",a)).status,200);
   assert.equal((await f.req(route,{token:a})).body.items[0].title,"A-final");
+});
+
+test("R1: admission, concurrent and obsolete sync fences protect the superseding binding",async t=>{
+  const f=await fixture(t),a=f.sa.accessToken,b=f.sb.accessToken,r=f.registry;
+  await f.connect(a,"71","A");await f.connect(b,"72","B",3600,"other");
+  for(const token of [a,b])assert.equal((await f.post("/v1/canvas/sync",token)).status,200);
+  const route="/v1/courses/42/assignments",original=f.state(f.a.accountId),old=r.authenticate("Bearer "+a);
+  const fresh=r.refresh(f.sa.refreshToken).accessToken;
+  await assert.rejects(r.canvas.sync(old),{code:"UNAUTHENTICATED"});
+  f.local(d=>d.prepare("UPDATE users SET academic_read=0 WHERE user_id=?").run(f.a.userId));
+  assert.equal((await f.post("/v1/canvas/sync",fresh)).status,403);
+  f.local(d=>d.prepare("UPDATE users SET academic_read=1 WHERE user_id=?").run(f.a.userId));
+  assert.deepEqual(f.state(f.a.accountId),original);
+  const gate={enter:deferred(),leave:deferred()};f.p.flags.sync=gate;
+  const pending=f.post("/v1/canvas/sync",fresh);await gate.enter.promise;
+  try{
+    const during=f.state(f.a.accountId);
+    assert.equal(during.sync_status,"required");assert.equal(during.synced_revision,null);
+    assert.equal((await f.req(route,{token:fresh})).status,503);
+    assert.equal((await f.post("/v1/canvas/sync",fresh)).status,409);
+    assert.equal((await f.post("/v1/canvas/refresh",fresh)).status,409);
+    assert.deepEqual(f.state(f.a.accountId),during);
+    await f.connect(fresh,"71","A-new");
+    const superseding=f.state(f.a.accountId);
+    assert.notEqual(superseding.credential_id,original.credential_id);
+    gate.leave.resolve();assert.equal((await pending).status,503);
+    assert.deepEqual(f.state(f.a.accountId),superseding);
+    assert.equal(f.generation(f.a.accountId),1);
+  }finally{gate.leave.resolve();delete f.p.flags.sync;}
+  assert.equal((await f.post("/v1/canvas/sync",fresh)).status,200);
+  const final=f.state(f.a.accountId);
+  await assert.rejects(r.canvas.sync(old),{code:"UNAUTHENTICATED"});
+  assert.deepEqual(f.state(f.a.accountId),final);
+  assert.equal((await f.req(route,{token:fresh})).body.items[0].title,"A-new");
+  assert.equal((await f.req(route,{token:b})).body.items[0].title,"B");
+  assert.equal(f.generation(f.b.accountId),1);
+  // A mismatched marker must not report success when the read gate denies.
+  f.local(d=>d.prepare("UPDATE p2_bindings SET synced_revision=NULL WHERE account_id=?").run(f.a.accountId));
+  assert.equal((await f.req("/v1/account",{token:fresh})).body.academicSyncStatus,"required");
+  assert.equal((await f.req(route,{token:fresh})).status,503);
+  assert.equal((await f.post("/v1/canvas/sync",fresh)).status,200);
 });
