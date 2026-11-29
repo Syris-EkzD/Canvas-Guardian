@@ -142,3 +142,5 @@ operational/backup gates #17/#18/#20, physical mobile QA and HTTPS are not
 resolved by synthetic tests. No public exposure or production readiness.
 
 P2 H1 hardening: authenticated principal objects are immutable and carry an in-process WeakMap lease tied to the originating access digest. Rotation, expiry, revocation and authVersion changes invalidate retained principals. Cloned/forged objects do not carry a lease. No raw bearer is retained or persisted. Durable OAuth callback authority is separate.
+
+Registry v2 and Canvas OAuth are documented separately in [P2](p2-vault-oauth.md). The v1 initializer/open path remains available only for the original synthetic P1 tests; explicit v2 migration is required before enabling P2.

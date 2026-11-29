@@ -1,11 +1,12 @@
 const {test,before,after}=require("node:test");
 const assert=require("node:assert/strict");
 const fs=require("node:fs"),os=require("node:os"),path=require("node:path"),net=require("node:net");
-const {randomBytes}=require("node:crypto");
+const {randomBytes,randomUUID}=require("node:crypto");
 const {EventEmitter}=require("node:events");
 const Database=require("better-sqlite3");
 const {initializeRegistry,migrateP2Registry,openRegistry}=require("../src/p1-registry");
-const {accountPath,openExisting}=require("../src/p1-storage");
+const {accountPath,openExisting,openAccount,initializeBoundAccount,bindingFor}=require("../src/p1-storage");
+const {createAcademicState}=require("../src/core-academic-state");
 const {createVault,createSecretStore}=require("../src/p2-vault");
 const {P2_SCHEMA}=require("../src/p2-schema");
 const {createCanvasTransport,publicAddress}=require("../src/p2-transport");
@@ -108,7 +109,7 @@ async function fixture(t,options={}){
   const a=await registry.redeem(registry.issueInvite(owner.userId).invite,"student-a",password);
   const b=await registry.redeem(registry.issueInvite(owner.userId).invite,"student-b",password);
   const sa=await registry.login("student-a",password),sb=await registry.login("student-b",password);
-  const app=await startP1Api({registry,now,monotonic});
+  let app=await startP1Api({registry,now,monotonic});
   t.after(async()=>{await app.stop();registry.close();fs.rmSync(root,{recursive:true,force:true});});
   async function req(route,{method="GET",token,body}={}){
     const response=await fetch("http://127.0.0.1:"+app.server.address().port+route,{
@@ -133,7 +134,9 @@ async function fixture(t,options={}){
   }
   const generation=id=>{const d=openExisting(accountPath(root,id),true);try{return d.prepare("SELECT generation FROM guardian_sync").get().generation;}finally{d.close();}};
   const state=id=>local(d=>d.prepare("SELECT * FROM p2_bindings WHERE account_id=?").get(id));
-  return {root,clock,registry,owner,a,b,sa,sb,ownerSession:oldOwnerSession,p,req,post,start,cb,connect,local,generation,state};
+  return {root,clock,get registry(){return registry;},owner,a,b,sa,sb,ownerSession:oldOwnerSession,p,req,post,start,cb,connect,local,generation,state,
+    async reopen(){await app.stop();registry.close();registry=openRegistry(root,{now,monotonic,p2});app=await startP1Api({registry,now,monotonic});}};
+
 }
 test("vault AEAD metadata, nonce, corruption, key version, CAS and re-encryption",()=>{
   const k1=randomBytes(32),k2=randomBytes(32),m={owner:"user:account",id:"secret-id",type:"canvas-oauth",revision:1};
@@ -257,16 +260,17 @@ test("binding publication interruptions resume without re-exchange; cancelled or
   let interruptStage=true,interruptStorage=true;
   const f=await fixture(t,{afterStage:()=>{if(interruptStage)throw Error("synthetic stage interruption");},
     afterStorage:()=>{if(interruptStorage)throw Error("synthetic storage interruption");}});
-  const {p,req,post,registry:r}=f;let a=f.sa.accessToken;const b=f.sb.accessToken;
+  const {p,req,post}=f;let r=f.registry,a=f.sa.accessToken;const b=f.sb.accessToken;
   const state=await f.start(a);assert.equal((await f.cb(state,{code:p.issue("71","A")})).status,500);
   assert.equal(f.state(f.a.accountId).status,"staging");
   assert.equal((await req("/v1/courses",{token:a})).status,503);
   assert.equal((await f.cb(state,{code:p.issue("71","A")})).status,400);
   const exchangeCount=()=>p.calls.filter(x=>x.method==="POST").length;
   const before=exchangeCount();interruptStage=false;
+  await f.reopen();r=f.registry;
   assert.equal((await post("/v1/canvas/oauth/resume",a)).status,500);
   assert.equal(f.generation(f.a.accountId),0);assert.equal((await req("/v1/courses",{token:a})).status,503);
-  interruptStorage=false;a=r.refresh(f.sa.refreshToken).accessToken;
+  interruptStorage=false;await f.reopen();r=f.registry;a=r.refresh(f.sa.refreshToken).accessToken;
   assert.equal((await post("/v1/canvas/oauth/resume",a)).status,200);assert.equal(exchangeCount(),before);
   assert.equal((await post("/v1/canvas/sync",a)).status,200);
   const gate={enter:deferred(),leave:deferred()};p.flags.exchange=gate;
@@ -387,4 +391,48 @@ test("rotated access lease cannot publish refresh; staged resume requires curren
   p.flags.unauthorized=false;
   assert.equal(f.state(f.a.accountId).status,"reauthorization");
   assert.equal((await req("/v1/courses",{token:fresh.accessToken})).status,503);
+});
+
+test("explicit registry migration preserves an existing P1 binding, academic generation, draft and auth rows",async t=>{
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),"cg-p2-migrate-")),now=()=>Date.parse("2026-11-30T00:00:00Z"),p=provider();
+  initializeRegistry(root);let r=openRegistry(root,{now});
+  t.after(()=>{r.close();fs.rmSync(root,{recursive:true,force:true});});
+  const owner=await r.bootstrapOwner("owner",password);
+  const a=await r.redeem(r.issueInvite(owner.userId).invite,"member",password);
+  const s=await r.login("member",password);
+  const local=work=>{const db=openExisting(path.join(root,"registry.sqlite"));try{return work(db);}finally{db.close();}};
+  const row=local(db=>db.prepare("SELECT * FROM accounts WHERE account_id=?").get(a.accountId));
+  const bound={...row,connection_status:"verified",binding_id:randomUUID(),canvas_origin:origin,canvas_profile_id:"71",binding_revision:1};
+  // Only reconstruct a previously accepted P1 synthetic fixture, not P2 binding code.
+  initializeBoundAccount(root,bound,now);
+  local(db=>db.prepare("UPDATE accounts SET connection_status='verified',binding_id=?,canvas_origin=?,canvas_profile_id='71',binding_revision=1 WHERE account_id=?")
+    .run(bound.binding_id,origin,a.accountId));
+  const academic=createAcademicState({binding:bindingFor(root,bound),checkBinding:()=>{},openVerifiedState:write=>openAccount(root,bound,!write)});
+  const at=new Date(now()).toISOString();
+  academic.publish(0,{courses:[{id:"42",course_code:"P1 course"}],items:[{id:"101",courseId:"42",name:"P1 historical",
+    published:true,submitted:false,excused:null}]},at,at);
+  const db=openAccount(root,bound,false);let draft;
+  try{draft=require("../src/ai-workspace").saveDraft(db,42,{courseId:"42",assignmentId:"101"},{draft:"synthetic prior draft"});}
+  finally{db.close();}
+  const authRows=()=>local(db=>JSON.stringify(["users","accounts","invites","sessions","spent_refresh"].map(name=>db.prepare("SELECT * FROM "+name+" ORDER BY 1").all())));
+  const before=authRows();r.close();
+  assert.deepEqual(migrateP2Registry(root),{version:2,migrated:true});
+  assert.equal(authRows(),before);
+  r=openRegistry(root,{now,p2:{institutions,vault:{keys:new Map([[1,randomBytes(32)]]),activeVersion:1},transport:p.transport}});
+  r.canvas.installDeveloperKey("fixture","synthetic-dev-secret");
+  const principal=r.authenticate("Bearer "+s.accessToken);
+  assert.equal(r.connection(principal).connectionStatus,"reauthorization");
+  code(()=>r.resolveAcademic(principal),"ACCOUNT_UNVERIFIED");
+  const state=new URL(r.canvas.start(principal,"fixture").authorizationUrl).searchParams.get("state");
+  await r.canvas.callback({state,code:p.issue("71","P2 updated")});
+  const inspect=()=>{const d=openAccount(root,bound);try{return {
+    generation:d.prepare("SELECT generation FROM guardian_sync").get().generation,
+    draft:d.prepare("SELECT body FROM ai_drafts WHERE id=?").get(draft).body,
+    binding:d.prepare("SELECT canvas_profile_id FROM guardian_account").get().canvas_profile_id
+  };}finally{d.close();}};
+  assert.deepEqual(inspect(),{generation:1,draft:"synthetic prior draft",binding:"71"});
+  code(()=>r.resolveAcademic(principal),"SNAPSHOT_UNAVAILABLE");
+  assert.deepEqual(await r.canvas.sync(principal),{generation:2,syncStatus:"success"});
+  assert.deepEqual(inspect(),{generation:2,draft:"synthetic prior draft",binding:"71"});
+  assert.equal(r.resolveAcademic(principal).optionalVerifiedCanvasBinding.bindingId,bound.binding_id);
 });
