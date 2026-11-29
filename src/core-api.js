@@ -43,6 +43,23 @@ function queryFor(target, route) {
       (Number(offset) > 0 && revision === undefined)) throw new CoreError("INVALID_QUERY");
   return { view, limit: Number(limit), offset: Number(offset), revision };
 }
+function activityDto({ view, limit, offset, revision }, result, items, overrides, {accountId, evaluatedAt, ageSeconds, revisionContext=[]}) {
+  const projected = selectActivities(items, key => overrides.get(key), view, evaluatedAt)
+    .map(({ item, status }) => ({
+      key: item.key, courseId: item.courseId, assignmentId: item.id,
+      courseName: item.course, title: item.name, dueAt: item.dueAt ?? null,
+      canvasUrl: item.htmlUrl ?? null, guardianStatus: status, submitted: false,
+    }));
+  const digest = createHash("sha256").update(JSON.stringify([accountId, view, ...revisionContext, projected])).digest("hex");
+  if (revision !== undefined && digest !== revision) throw new CoreError("VIEW_CHANGED");
+  const total = projected.length;
+  return { accountId, view, timezone: TIMEZONE, evaluatedAt: evaluatedAt.toISOString(),
+    freshness: { source: "canvas", fetchedAt: result.snapshot.fetchedAt,
+      ageSeconds: ageSeconds,
+      maxAgeSeconds: 60, state: result.state },
+    page: { limit, offset, total, nextOffset: offset + limit < total ? offset + limit : null, revision: digest },
+    items: projected.slice(offset, offset + limit) };
+}
 function createActivityService({ canvas, state, academic, accountId, now = Date.now, monotonic = () => performance.now() }) {
   let snapshot = null, inFlight = null, unverified = false;
   const lifetime = new AbortController();
@@ -81,32 +98,18 @@ function createActivityService({ canvas, state, academic, accountId, now = Date.
     }
     return { snapshot: await inFlight, state: "fresh" };
   }
-  function activityDto({ view, limit, offset, revision }, result, items, overrides) {
-    const evaluatedAt = new Date(now());
-    const projected = selectActivities(items, key => overrides.get(key), view, evaluatedAt)
-      .map(({ item, status }) => ({
-        key: item.key, courseId: item.courseId, assignmentId: item.id,
-        courseName: item.course, title: item.name, dueAt: item.dueAt ?? null,
-        canvasUrl: item.htmlUrl ?? null, guardianStatus: status, submitted: false,
-      }));
-    const digest = createHash("sha256").update(JSON.stringify([accountId, view, projected])).digest("hex");
-    if (revision !== undefined && digest !== revision) throw new CoreError("VIEW_CHANGED");
-    const total = projected.length;
-    return { accountId, view, timezone: TIMEZONE, evaluatedAt: evaluatedAt.toISOString(),
-      freshness: { source: "canvas", fetchedAt: result.snapshot.fetchedAt,
-        ageSeconds: Math.max(0, Math.floor((monotonic() - result.snapshot.tick) / 1000)),
-        maxAgeSeconds: 60, state: result.state },
-      page: { limit, offset, total, nextOffset: offset + limit < total ? offset + limit : null, revision: digest },
-      items: projected.slice(offset, offset + limit) };
+  function project(query, result, items, overrides) {
+    return activityDto(query, result, items, overrides, {accountId,
+      evaluatedAt:new Date(now()), ageSeconds:Math.max(0, Math.floor((monotonic()-result.snapshot.tick)/1000))});
   }
   return {
     async activities(query) {
       const result = await refresh();
-      if (!academic) return activityDto(query, result, result.snapshot.items, state.overrides());
+      if (!academic) return project(query, result, result.snapshot.items, state.overrides());
       return academic.read({activities: true}, ({sync, assignments, overrides}) => {
         if (sync.generation !== result.snapshot.generation || sync.last_result !== "success")
           throw new CoreError("SNAPSHOT_UNAVAILABLE");
-        return activityDto(query, result, assignments.map(normalized), overrides);
+        return project(query, result, assignments.map(normalized), overrides);
       });
     },
     async courses(route, courseId, query) {
@@ -218,4 +221,4 @@ function createCoreApi({ authenticate, service, resolveService, allowedRoutes, m
   server.on("connect", (req, socket) => socket.destroy());
   return server;
 }
-module.exports = { createCoreApi, createActivityService };
+module.exports = { createCoreApi, createActivityService, activityDto };

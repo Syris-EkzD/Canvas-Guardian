@@ -1,0 +1,48 @@
+name: Mobile CI
+
+on:
+  pull_request:
+    branches: [main, feat/p2-vault-canvas-oauth]
+    paths:
+      - 'mobile/**'
+      - '.github/workflows/mobile-ci.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  mobile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: mobile
+    env:
+      EXPO_NO_TELEMETRY: '1'
+    steps:
+      - name: Checkout candidate
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24.15.0'
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+      - name: Record tested revision
+        run: |
+          git rev-parse HEAD
+          node --version
+          npm --version
+      - name: Install mobile dependencies
+        run: npm ci --no-audit --no-fund
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Lint
+        run: npm run lint
+      - name: Fixture unit tests
+        run: npm test
+      - name: Mocked component tests
+        run: npm run test:components

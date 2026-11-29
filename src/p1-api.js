@@ -1,7 +1,7 @@
 const { randomUUID } = require("node:crypto");
 const { performance } = require("node:perf_hooks");
-const { createCoreApi } = require("./core-api");
-const { readCourses } = require("./core-course-service");
+const { createCoreApi, activityDto } = require("./core-api");
+const { readCourses, normalized } = require("./core-course-service");
 const { CoreError } = require("./core-errors");
 
 const fail = code => { throw new CoreError(code); };
@@ -43,6 +43,17 @@ function createP1Api({registry,now=Date.now,monotonic=()=>performance.now()}) {
     return {
       status:()=>({accountId,timezone:context.timezone,...academic.status(),
         scheduleConfiguredMinutes:10,runtimeHealth:"unverified"}),
+      activities(query) {
+        return academic.read({activities:true}, ({sync,assignments,overrides})=>{
+          const at=now(), fetchedAt=sync.last_success_at, age=at-Date.parse(fetchedAt);
+          if (!sync.generation || sync.last_result!=="success" || !Number.isFinite(age) || age<0 || age>=60_000)
+            fail("SNAPSHOT_UNAVAILABLE");
+          if(context.timezone!=="Asia/Manila")fail("SERVICE_UNAVAILABLE");
+          return activityDto(query,{snapshot:{fetchedAt},state:"cached"},assignments.map(normalized),overrides,
+            {accountId,evaluatedAt:new Date(at),ageSeconds:Math.floor(age/1000),
+              revisionContext:[context.optionalVerifiedCanvasBinding.revision,sync.generation]});
+        });
+      },
       courses(route,courseId,query) {
         const result=academic.read({},({sync})=>{
           const age=now()-Date.parse(sync.last_success_at);
@@ -55,7 +66,7 @@ function createP1Api({registry,now=Date.now,monotonic=()=>performance.now()}) {
     };
   }
   const server=createCoreApi({authenticate:header=>registry.authenticate(header),resolveService,
-    allowedRoutes:["status","courses","course","assignments"],monotonic});
+    allowedRoutes:["status","courses","course","assignments",...(registry.canvas?["activities"]:[])],monotonic});
   const core=server.listeners("request")[0];
   server.removeListener("request",core);
   let start=monotonic(), count=0;

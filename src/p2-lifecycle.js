@@ -81,6 +81,13 @@ function createP2Lifecycle({db,root,now,tx,assertPrincipal,assertFamily,account,
     if(!b||connectionStatus(a,b)!=="connected")return "unavailable";
     return b.sync_status==="success"&&b.synced_revision!==a.binding_revision?"required":b.sync_status;
   }
+  function attemptStatus(a) {
+    const x=attempt(a.account_id);
+    if(!x)return {state:"none",expiresAt:null};
+    const active=["pending","exchanging","staged"].includes(x.status);
+    return {state:active&&now()>=x.expires_at?"expired":x.status,
+      expiresAt:new Date(x.expires_at).toISOString()};
+  }
   function list(principal) {
     assertPrincipal(principal,"connection:manage:self");
     return {institutions:[...catalog.values()].map(({id,label,origin})=>({id,label,origin}))};
@@ -421,6 +428,6 @@ function createP2Lifecycle({db,root,now,tx,assertPrincipal,assertFamily,account,
     assertPrincipal(principal,"connection:manage:self");
     return {connectionStatus:"disconnected",upstreamRevocation};
   }
-  return Object.freeze({installDeveloperKey,list,start,callback,resume,cancel,sync,refresh,disconnect,connectionStatus,syncStatus,checkRead});
+  return Object.freeze({installDeveloperKey,list,start,callback,resume,cancel,sync,refresh,disconnect,connectionStatus,syncStatus,attemptStatus,checkRead});
 }
 module.exports={createP2Lifecycle,SCOPES,CALLBACK};
