@@ -24,7 +24,8 @@ export function createStore(initialClient?: FixtureClient) {
   function cancel(view: View) {
     requests[view]++;
     const old = state.views[view];
-    if (old.busy) put(view,{snapshot:old.complete,complete:old.complete,busy:false,stale:!!old.complete});
+    // Cancel publication, not validated visible data. Only successful full loads update complete.
+    if (old.busy) put(view,{...old,busy:false});
   }
   function lock(error: DemoError) {
     epoch++;
