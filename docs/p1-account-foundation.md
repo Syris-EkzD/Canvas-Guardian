@@ -85,13 +85,14 @@ credentials under BEGIN IMMEDIATE; spent refresh digest records family,
 reuse revokes only that family, even on concurrent retries. Ambiguous
 response: discard old token and reauthenticate, do not blindly retry.
 No token response cache. Session revocation checks live registry on each
-request and before academic response. Password reset/suspension increases
+request and before academic response; exact access token rechecked after
+HTTP body receipt before authenticated account/session operations. Password reset/suspension increases
 authVersion and invalidates all previous sessions. Logout revokes current
 device; own-device revoke only. Expired access cannot be used for logout,
 refresh or local revocation needed. Revoked/expired rows retained in this
 synthetic registry; retention/cleanup and production limits are not frozen.
-No raw credential, account identity, role, device or scope accepted from
-client as authorization. Principal fields userId/accountId/deviceId/sessionId/
+No client-selected account identity, role, device or scope accepted as
+caller authorization. Principal fields userId/accountId/deviceId/sessionId/
 role/scopes/authVersion, server-derived. Connection and session self scopes
 plus academic:read when enabled.
 
@@ -112,7 +113,8 @@ for unexpected errors. No distinction between wrong password/unknown user.
   {refreshToken} -> 200 {sessionId,deviceId,accessToken,refreshToken,
   accessExpiresAt,refreshExpiresAt,refreshAbsoluteExpiresAt} (UTC ISO).
 - GET /v1/account (connection:manage:self bearer) -> 200 {userId,accountId,
-  role,timezone,lifecycleStatus,connectionStatus,storageStatus}.
+  role,timezone,lifecycleStatus,connectionStatus,storageStatus,storageHealth
+  (unverified, no academic DB opened)}.
 - POST /v1/auth/logout (session:manage:self bearer, no body) -> {revoked:true}.
 - POST /v1/auth/revoke-device {deviceId} (same scope) -> {revoked:true},
   404 for unknown/other-account device. Device ID selects revocation target

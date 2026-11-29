@@ -5,6 +5,8 @@ const Database = require("better-sqlite3");
 const { CoreError } = require("./core-errors");
 const { integrity, verifySchema, initializeAcademicSchema } = require("./core-schema");
 const { createAcademicState } = require("./core-academic-state");
+const { configuredOrigin, canonicalId } = require("./core-canvas");
+const IDENTITY_SQL = "CREATE TABLE p1_identity (slot INTEGER PRIMARY KEY CHECK(slot=1),account_id TEXT NOT NULL UNIQUE,user_id TEXT NOT NULL UNIQUE)";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const unavailable = () => { throw new CoreError("SERVICE_UNAVAILABLE"); };
@@ -39,6 +41,7 @@ function openExisting(file, readonly = false) {
   try {
     db = new Database(file, { fileMustExist: true, readonly, timeout: 250 });
     db.pragma("foreign_keys = ON");
+    if(db.pragma("foreign_keys",{simple:true})!==1) unavailable();
     return db;
   } catch { db?.close(); unavailable(); }
 }
@@ -69,6 +72,8 @@ function accountPath(root, accountId) {
   return path.join(protectedRoot(root), accountId + ".db");
 }
 function identity(db, accountId, userId) {
+  const entry=db.prepare("SELECT type,sql FROM sqlite_master WHERE name='p1_identity'").get();
+  if(entry?.type!=="table"||entry.sql!==IDENTITY_SQL) unavailable();
   const rows = db.prepare("SELECT slot,account_id,user_id FROM p1_identity").all();
   if (rows.length !== 1 || rows[0].slot !== 1 || rows[0].account_id !== accountId ||
       rows[0].user_id !== userId || db.pragma("user_version", {simple: true}) !== 1) mismatch();
@@ -89,7 +94,7 @@ function provisionAccount(root, row) {
     if (e.code !== "ENOENT") throw e;
     try {
       publishNew(file, db => {
-        db.exec("CREATE TABLE p1_identity (slot INTEGER PRIMARY KEY CHECK(slot=1),account_id TEXT NOT NULL UNIQUE,user_id TEXT NOT NULL UNIQUE); PRAGMA user_version=1");
+        db.exec(IDENTITY_SQL); db.pragma("user_version=1");
         db.prepare("INSERT INTO p1_identity VALUES (1,?,?)").run(row.account_id,row.user_id);
       });
     } catch (e) { if (e.code !== "EEXIST") throw e; }
@@ -103,6 +108,11 @@ function provisionAccount(root, row) {
 function bindingFor(root,row) {
   if (row.storage_status !== "ready" || row.lifecycle !== "active" || row.connection_status !== "verified")
     mismatch();
+  try {
+    if (!UUID.test(row.user_id) || !UUID.test(row.binding_id) ||
+      configuredOrigin(row.canvas_origin)!==row.canvas_origin || canonicalId(row.canvas_profile_id)!==row.canvas_profile_id ||
+      !Number.isSafeInteger(row.binding_revision) || row.binding_revision<1) mismatch();
+  } catch { mismatch(); }
   return {ownerId:row.user_id,accountId:row.account_id,canvasOrigin:row.canvas_origin,
     canvasProfileId:row.canvas_profile_id,statePath:accountPath(root,row.account_id)};
 }

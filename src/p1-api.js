@@ -88,6 +88,14 @@ function createP1Api({registry,now=Date.now,monotonic=()=>performance.now()}) {
       if(route==="/v1/account")actor=principal(req,"connection:manage:self");
       if(route==="/v1/auth/logout"||route==="/v1/auth/revoke-device")actor=principal(req,"session:manage:self");
       const data=await body(req,fields);
+      // Body receipt can yield to refresh/revocation. Revalidate the exact
+      // presented token, not merely the session ID, before any effect/read.
+      if(actor) {
+        const latest=principal(req,route==="/v1/account"?"connection:manage:self":"session:manage:self");
+        if (["userId","accountId","deviceId","sessionId","authVersion"].some(key=>latest[key]!==actor[key]))
+          fail("UNAUTHENTICATED");
+        actor=latest;
+      }
       let result;
       switch(route){
         case "/v1/auth/redeem": result=await registry.redeem(data.invite,data.username,data.password);break;

@@ -4,6 +4,7 @@ const fs=require("node:fs");
 const os=require("node:os");
 const path=require("node:path");
 const net=require("node:net");
+const http=require("node:http");
 const {createHash,randomUUID}=require("node:crypto");
 const {initializeRegistry,openRegistry}=require("../src/p1-registry");
 const {accountPath,openExisting,openAccount,initializeBoundAccount}=require("../src/p1-storage");
@@ -50,6 +51,7 @@ async function fixture(t,options={}){
   t.after(async()=>{await app?.stop();registry.close();fs.rmSync(root,{recursive:true,force:true});});
   return {root,clock,now,monotonic,local,get registry(){return registry;},
     reopen(){registry.close();registry=openRegistry(root,{now,monotonic});},
+    get port(){return app.server.address().port;},
     async start(){
       app=await startP1Api({registry,now,monotonic});
       return async(route,{method="GET",token,body,extraHeaders={}}={})=>{
@@ -73,7 +75,7 @@ function bind(f,accountId,profile,title){
     canvasProfileId:profile,statePath:accountPath(f.root,accountId)};
   const academic=createAcademicState({binding,checkBinding:()=>{},openVerifiedState:write=>openAccount(f.root,bound,!write)});
   const at=new Date(f.now()).toISOString();
-  academic.publish(academic.capture(),{courses:[{id:"42",course_code:"Course "+title}],
+  academic.publish(academic.capture(),{courses:[{id:"42",course_code:"Course "+title},...(profile==="72"?[{id:"99",course_code:"B private course"}]:[])],
     items:[{id:"101",courseId:"42",name:title,dueAt:at,
       htmlUrl:bound.canvas_origin+"/courses/42/assignments/101",published:true,submitted:false,excused:null},
       {id:"102",courseId:"42",name:"Unpublished "+title,published:false,submitted:false,excused:null}]},at,at);
@@ -110,6 +112,7 @@ test("P1 real HTTP/SQLite: invited A/B with colliding IDs, strict account and sc
   const own=await req("/v1/account",{token:sa.accessToken});
   assert.equal(own.status,200);
   assert.equal(own.body.accountId,A.accountId);assert.equal(own.body.connectionStatus,"unconnected");
+  assert.equal(own.body.storageHealth,"unverified");
   assert.equal((await req("/v1/courses",{token:sa.accessToken})).body.error.code,"ACCOUNT_UNVERIFIED");
   const boundA=bind(f,A.accountId,"71","A-only"),boundB=bind(f,B.accountId,"72","B-only");
   assert.throws(()=>f.local(db=>db.prepare("UPDATE accounts SET canvas_profile_id=? WHERE account_id=?")
@@ -132,12 +135,16 @@ test("P1 real HTTP/SQLite: invited A/B with colliding IDs, strict account and sc
   const ignored=await req(route,{token:sa.accessToken,extraHeaders:{"X-Account-Id":B.accountId,"X-Role":"owner"}});
   assert.equal(ignored.body.items[0].title,"A-only");
   assert.equal((await req("/v1/accounts/"+B.accountId+"/courses",{token:sa.accessToken})).status,404);
-  assert.equal((await req("/v1/courses/999",{token:sa.accessToken})).status,404);
+  assert.equal((await req("/v1/courses/99",{token:sa.accessToken})).status,404);
+  assert.equal((await req("/v1/courses/99",{token:sb.accessToken})).body.course.courseName,"B private course");
+  assert.equal((await post("/v1/auth/revoke-device",{deviceId:sb.deviceId},sa.accessToken)).status,404);
+  assert.equal((await req("/v1/account",{token:sb.accessToken})).status,200);
   assert.equal((await req("/v1/courses/42",{token:sa.accessToken})).body.course.courseName,"Course A-only");
   assert.equal((await req("/v1/status",{token:sa.accessToken})).body.monitoring,"stopped");
   assert.equal((await req("/v1/status",{token:sa.accessToken})).body.calendarSyncEnabled,false);
   assert.equal((await req(route,{token:so.accessToken})).body.error.code,"ACCOUNT_UNVERIFIED");
-  assert.equal((await post("/v1/auth/invite",{role:"owner"},sa.accessToken)).status,404);
+  assert.equal((await post("/v1/auth/invite",{role:"owner"},sa.accessToken)).body.error.code,"INVALID_REQUEST");
+  assert.equal((await post("/v1/auth/invite",undefined,sa.accessToken)).status,404);
   assert.equal((await post("/v1/courses/42",{accountId:B.accountId},sa.accessToken)).status,400);
   assert.equal((await req("/v1/activities",{token:sa.accessToken})).status,404);
   let resolveCalls=0;
@@ -254,11 +261,38 @@ test("P1 generic login failures, rate limits, rotation race, independent devices
   assert.equal((await post("/v1/auth/logout",undefined,fresh.body.accessToken)).status,200);
   assert.equal((await req("/v1/account",{token:fresh.body.accessToken})).status,401);
   const four=await login();
+  // Hold the HTTP body after initial authorization, then rotate the caller's
+  // token. A stale access token must not revoke another device.
+  const target=await login();
+  let reached;
+  const entered=new Promise(resolve=>{reached=resolve;});
+  const originalAuth=r.authenticate;
+  r.authenticate=(header,scope)=>{
+    const result=originalAuth(header,scope);
+    if(header===headers(four.accessToken)&&scope==="session:manage:self")reached();
+    return result;
+  };
+  const payload=JSON.stringify({deviceId:target.deviceId});
+  let request;
+  const response=new Promise((resolve,reject)=>{
+    request=http.request({host:"127.0.0.1",port:f.port,path:"/v1/auth/revoke-device",method:"POST",
+      headers:{Authorization:headers(four.accessToken),"Content-Type":"application/json","Content-Length":Buffer.byteLength(payload)}},
+      res=>{res.resume();res.on("end",()=>resolve(res.statusCode));});
+    request.on("error",reject);
+    request.flushHeaders();
+  });
+  await entered;
+  const fourRotated=r.refresh(four.refreshToken);
+  request.end(payload);
+  assert.equal(await response,401);
+  assert.equal((await req("/v1/account",{token:target.accessToken})).status,200);
+  r.authenticate=originalAuth;
   f.clock.at+=15*MIN;
-  assert.equal((await req("/v1/account",{token:four.accessToken})).status,401);
-  const renewed=r.refresh(four.refreshToken);
+  assert.equal((await req("/v1/account",{token:fourRotated.accessToken})).status,401);
+  const renewed=r.refresh(fourRotated.refreshToken);
   f.clock.at+=14*DAY;
   throwsCode(()=>r.refresh(renewed.refreshToken),"UNAUTHENTICATED");
+  f.clock.tick+=MIN;
   const five=await login();
   const recovered=await r.recover("member",a.recoveryCode,otherPassword);
   assert.ok(recovered.recoveryCode);

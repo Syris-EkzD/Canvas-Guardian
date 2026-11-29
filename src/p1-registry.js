@@ -43,7 +43,7 @@ function openRegistry(root, { now = Date.now, monotonic = () => require("node:pe
     const schema = db.prepare("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL").all().map(x=>x.sql);
     if (db.pragma("user_version",{simple:true}) !== 1 || schema.length !== SCHEMA.length ||
         SCHEMA.some(sql => !schema.includes(sql))) fail("SERVICE_UNAVAILABLE");
-    db.pragma("journal_mode = WAL");
+    if(db.pragma("journal_mode = WAL",{simple:true})!=="wal") fail("SERVICE_UNAVAILABLE");
   } catch (e) { db.close(); throw e; }
   const tx = work => db.transaction(work).immediate();
   const account = id => db.prepare("SELECT * FROM accounts WHERE account_id=?").get(id);
@@ -53,7 +53,7 @@ function openRegistry(root, { now = Date.now, monotonic = () => require("node:pe
   const session = id => db.prepare("SELECT * FROM sessions WHERE session_id=?").get(id);
   const requireOwner = id => {
     const u = user(id), a = userAccount(id);
-    if (!u || u.role !== "owner" || a?.lifecycle !== "active") fail("FORBIDDEN");
+    if (!u || u.role !== "owner" || a?.lifecycle !== "active" || a.storage_status !== "ready") fail("FORBIDDEN");
   };
   let kdfBusy = false, window = monotonic(), attempts = 0;
   const names = new Map();
@@ -227,7 +227,7 @@ function openRegistry(root, { now = Date.now, monotonic = () => require("node:pe
   function connection(principal) {
     const a=assertPrincipal(principal);
     return {userId:principal.userId,accountId:a.account_id,role:principal.role,timezone:a.timezone,
-      lifecycleStatus:a.lifecycle,connectionStatus:a.connection_status,storageStatus:a.storage_status};
+      lifecycleStatus:a.lifecycle,connectionStatus:a.connection_status,storageStatus:a.storage_status,storageHealth:"unverified"};
   }
   function revokeDevice(principal,deviceId) {
     if(!validId(deviceId)) fail("INVALID_REQUEST");
