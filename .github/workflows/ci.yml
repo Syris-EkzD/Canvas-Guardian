@@ -9,6 +9,7 @@ on:
       - main
       - qa/backend-integration-rehearsal
       - feat/p1-account-foundation
+      - feat/p2-vault-canvas-oauth
 
 jobs:
   test:

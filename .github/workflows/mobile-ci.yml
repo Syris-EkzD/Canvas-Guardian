@@ -2,7 +2,7 @@ name: Mobile CI
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, feat/p2-vault-canvas-oauth]
     paths:
       - 'mobile/**'
       - '.github/workflows/mobile-ci.yml'
