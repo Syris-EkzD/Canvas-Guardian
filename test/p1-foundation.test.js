@@ -317,3 +317,31 @@ test("P1 generic login failures, rate limits, rotation race, independent devices
   }
   f.clock.at+=10*DAY;throwsCode(()=>r.refresh(current.refreshToken),"UNAUTHENTICATED");
 });
+
+test("P1-H1/H2: retained lease invalidated by rotation, expiry and revoke; Unicode password policy",async t=>{
+  const f=await fixture(t),r=f.registry;
+  await rejectsCode(()=>r.bootstrapOwner("owner","😀".repeat(4)),"INVALID_REQUEST");
+  const long="😀".repeat(64);
+  const owner=await r.bootstrapOwner("owner",long);
+  const invite=r.issueInvite(owner.userId).invite;
+  await rejectsCode(()=>r.redeem(invite,"member","😀".repeat(14)),"INVALID_REQUEST");
+  const a=await r.redeem(invite,"member",long);
+  const one=await r.login("member",long);
+  const p=r.authenticate(headers(one.accessToken),"connection:manage:self");
+  const rotated=r.refresh(one.refreshToken);
+  throwsCode(()=>r.assertPrincipal(p),"UNAUTHENTICATED");
+  throwsCode(()=>r.assertPrincipal({...r.authenticate(headers(rotated.accessToken))}),"UNAUTHENTICATED");
+  const current=r.authenticate(headers(rotated.accessToken));
+  f.clock.at+=15*MIN;
+  throwsCode(()=>r.assertPrincipal(current),"UNAUTHENTICATED");
+  const next=r.refresh(rotated.refreshToken), q=r.authenticate(headers(next.accessToken));
+  r.revokeDevice(q,q.deviceId);
+  throwsCode(()=>r.assertPrincipal(q),"UNAUTHENTICATED");
+  await rejectsCode(()=>r.recover("member",a.recoveryCode,"😀".repeat(14)),"UNAUTHENTICATED");
+  const last=await r.login("member",long);
+  const retained=r.authenticate(headers(last.accessToken));
+  await r.recover("member",a.recoveryCode,"漢".repeat(64));
+  throwsCode(()=>r.assertPrincipal(retained),"UNAUTHENTICATED");
+  f.clock.tick+=MIN;
+  assert.ok((await r.login("member","漢".repeat(64))).accessToken);
+});

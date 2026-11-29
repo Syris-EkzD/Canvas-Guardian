@@ -8,6 +8,7 @@ on:
     branches:
       - main
       - qa/backend-integration-rehearsal
+      - feat/p1-account-foundation
 
 jobs:
   test:

@@ -17,7 +17,11 @@ const token = () => randomBytes(32).toString("base64url");
 const fail = code => { throw new CoreError(code); };
 const validToken = value => typeof value === "string" && TOKEN.test(value);
 const validName = value => typeof value === "string" && /^[a-z0-9][a-z0-9_.-]{2,63}$/.test(value);
-const validPassword = value => typeof value === "string" && Buffer.byteLength(value) >= 12 && Buffer.byteLength(value) <= 128;
+// Creation/recovery policy is independent of the existing scrypt-v1 hash format.
+const validPassword = value => typeof value === "string" && value.isWellFormed() &&
+  [...value].length >= 15 && Buffer.byteLength(value) <= 256;
+const validLoginPassword = value => validPassword(value) ||
+  (typeof value === "string" && Buffer.byteLength(value) >= 12 && Buffer.byteLength(value) <= 128);
 const validId = value => typeof value === "string" && UUID.test(value);
 const registryFile = root => path.join(protectedRoot(root), "registry.sqlite");
 
@@ -168,7 +172,7 @@ function openRegistry(root, { now = Date.now, monotonic = () => require("node:pe
   }
   async function login(username,password) {
     limit(validName(username)?username:"invalid");
-    if (!validName(username) || !validPassword(password)) fail("UNAUTHENTICATED");
+    if (!validName(username) || !validLoginPassword(password)) fail("UNAUTHENTICATED");
     const before=byName(username);
     if (!await matches(password,before?.password_hash)) fail("UNAUTHENTICATED");
     return tx(() => {
@@ -204,6 +208,8 @@ function openRegistry(root, { now = Date.now, monotonic = () => require("node:pe
     if (!result) fail("UNAUTHENTICATED");
     return result;
   }
+  // Opaque in-process lease: never serialize the digest or retain a raw bearer.
+  const leases = new WeakMap();
   function authenticate(header,requiredScope="academic:read") {
     if (typeof header!=="string" || !header.startsWith("Bearer ") || !validToken(header.slice(7))) fail("UNAUTHENTICATED");
     const s=db.prepare("SELECT * FROM sessions WHERE access_digest=?").get(digest(header.slice(7)));
@@ -213,14 +219,16 @@ function openRegistry(root, { now = Date.now, monotonic = () => require("node:pe
     const scopes=["connection:manage:self","session:manage:self"];
     if (u.academic_read===1) scopes.push("academic:read");
     if (!scopes.includes(requiredScope)) fail("FORBIDDEN");
-    return {userId:u.user_id,accountId:a.account_id,deviceId:s.device_id,sessionId:s.session_id,
-      role:u.role,scopes,authVersion:u.auth_version};
+    const principal = Object.freeze({userId:u.user_id,accountId:a.account_id,deviceId:s.device_id,sessionId:s.session_id,
+      role:u.role,scopes:Object.freeze(scopes),authVersion:u.auth_version});
+    leases.set(principal,s.access_digest);
+    return principal;
   }
   function assertPrincipal(principal,scope) {
     const s=session(principal.sessionId), current=activeSession(s);
     if (!current || s.device_id!==principal.deviceId || s.user_id!==principal.userId ||
         current.a.account_id!==principal.accountId || current.u.auth_version!==principal.authVersion ||
-        now()>=s.access_expires) fail("UNAUTHENTICATED");
+        now()>=s.access_expires || leases.get(principal)!==s.access_digest) fail("UNAUTHENTICATED");
     if (scope==="academic:read" && current.u.academic_read!==1) fail("FORBIDDEN");
     return current.a;
   }
@@ -278,6 +286,6 @@ function openRegistry(root, { now = Date.now, monotonic = () => require("node:pe
         status:row.connection_status,revision:row.binding_revision}};
   }
   return {bootstrapOwner,issueInvite,revokeInvite,redeem,resumeProvisioning,login,refresh,authenticate,
-    connection,revokeDevice,suspend,recover,resolveAcademic,close:()=>db.close()};
+    connection,revokeDevice,suspend,recover,resolveAcademic,assertPrincipal,close:()=>db.close()};
 }
 module.exports={initializeRegistry,openRegistry};
