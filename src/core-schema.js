@@ -139,6 +139,14 @@ function absentFile(file) {
   try { fs.lstatSync(file); return false; }
   catch (error) { if (error.code === "ENOENT") return true; throw error; }
 }
+function initializeAcademicSchema(db, binding, now = Date.now) {
+  for (const sql of Object.values(schema)) db.exec(sql);
+  const at = new Date(now()).toISOString();
+  db.prepare("INSERT INTO guardian_account VALUES (1,?,?,?,?,?,?)")
+    .run(binding.ownerId, binding.accountId, binding.canvasOrigin, binding.canvasProfileId, binding.statePath, at);
+  db.prepare("INSERT INTO guardian_sync VALUES (?,0,NULL,NULL,'never',NULL)").run(binding.accountId);
+  db.prepare("INSERT INTO guardian_schema_migrations VALUES (1,?)").run(at);
+}
 async function migrateCore({ registryFile, env = process.env, fetchImpl = global.fetch,
   expectedPath = LEGACY_PATH, backupPath, now = Date.now, beforeCommit = () => {} }) {
   const binding = registryBinding(registryFile);
@@ -186,12 +194,7 @@ async function migrateCore({ registryFile, env = process.env, fetchImpl = global
       if (version(db) !== 0 || db.pragma("data_version", {simple: true}) !== dataVersion) unavailable();
       validateLegacy(db);
       integrity(db);
-      for (const sql of Object.values(schema)) db.exec(sql);
-      const at = new Date(now()).toISOString();
-      db.prepare("INSERT INTO guardian_account VALUES (1,?,?,?,?,?,?)")
-        .run(binding.ownerId, binding.accountId, binding.canvasOrigin, binding.canvasProfileId, binding.statePath, at);
-      db.prepare("INSERT INTO guardian_sync VALUES (?,0,NULL,NULL,'never',NULL)").run(binding.accountId);
-      db.prepare("INSERT INTO guardian_schema_migrations VALUES (1,?)").run(at);
+      initializeAcademicSchema(db, binding, now);
       beforeCommit(); // Synthetic rollback injection; CLI never supplies this.
       verifySchema(db, binding);
       integrity(db);
@@ -214,4 +217,4 @@ if (require.main === module) {
       .catch(() => { console.error("Guardian migration failed; do not activate. Inspect offline."); process.exitCode = 1; });
   }
 }
-module.exports = { LEGACY_PATH, openState, verifySchema, registryBinding, integrity, migrateCore, safeErrors };
+module.exports = { LEGACY_PATH, openState, verifySchema, registryBinding, integrity, migrateCore, safeErrors, initializeAcademicSchema };
