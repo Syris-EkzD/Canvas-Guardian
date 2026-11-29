@@ -82,6 +82,8 @@ function provider(){
     const rows=[{id:101,course_id:42,name:record.label,published:true,due_at:"2026-12-01T00:00:00Z",
       submission:{workflow_state:"unsubmitted",user_id:record.profile}},
       {id:102,name:"private "+record.label,published:false}];
+    if(flags.empty)return json([]);
+    if(flags.paging)rows.push({id:103,name:record.label+'-extra',published:true,due_at:'2026-11-30T07:00:00Z',submission:{workflow_state:'unsubmitted',user_id:record.profile}});
     if(flags.foreignLink)return json(rows,200,{link:"<https://evil.fixture.example/api/v1/courses/42/assignments?page=2>; rel=next"});
     if(flags.partial)return json(rows,200,{link:"<"+host+u.pathname+"?page=2>; rel=next"});
     return json(rows);
@@ -134,7 +136,7 @@ async function fixture(t,options={}){
   }
   const generation=id=>{const d=openExisting(accountPath(root,id),true);try{return d.prepare("SELECT generation FROM guardian_sync").get().generation;}finally{d.close();}};
   const state=id=>local(d=>d.prepare("SELECT * FROM p2_bindings WHERE account_id=?").get(id));
-  return {root,clock,get registry(){return registry;},owner,a,b,sa,sb,ownerSession:oldOwnerSession,p,req,post,start,cb,connect,local,generation,state,
+  return {root,clock,baseUrl:()=>"http://127.0.0.1:"+app.server.address().port,get registry(){return registry;},owner,a,b,sa,sb,ownerSession:oldOwnerSession,p,req,post,start,cb,connect,local,generation,state,
     async reopen(work=async()=>{},overrides={}){await app.stop();registry.close();try{await work();}finally{
       Object.assign(p2,overrides);registry=openRegistry(root,{now,monotonic,p2});app=await startP1Api({registry,now,monotonic});}},
     key};
@@ -635,4 +637,119 @@ test("P3 stored activity reads isolate accounts and generations, never fetch pro
   assert.equal((await read(a)).status,200);
   assert.equal((await f.post("/v1/auth/logout",a)).status,200);
   assert.equal((await read(a)).status,401);
+});
+
+test("P3 actual mobile client and store: invite, OAuth, explicit sync, cancellation, isolation and recovery",async t=>{
+  const {createLoopbackTestClient,memorySessionStorage}=await import("../mobile/src/api/auth-client.ts");
+  const {createMobileRuntime}=await import("../mobile/src/api/runtime.ts");
+  const f=await fixture(t),{p}=f,storage=memorySessionStorage();
+  let gate,loseRefresh=false,refreshCalls=0,readCalls=0;
+  const transport=async(url,options)=>{
+    assert.equal(new URL(url).origin,f.baseUrl());assert.equal(options.redirect,"error");assert.equal(options.credentials,"omit");
+    const response=await fetch(url,options),path=new URL(url).pathname;
+    if(path==="/v1/auth/refresh"){refreshCalls++;if(loseRefresh){await response.text();throw Error("synthetic lost response");}}
+    if(path==="/v1/activities"){
+      readCalls++;
+      if(gate){const pending=gate;gate=undefined;pending.enter.resolve();await pending.leave.promise;}
+    }
+    return response;
+  };
+  const client=createLoopbackTestClient(f.baseUrl(),transport,()=>f.clock.at,storage);
+  const runtime=createMobileRuntime(client,()=>f.clock.at);
+  const state=()=>runtime.getState(),store=()=>state().store;
+  const tick=()=>{f.clock.tick+=60000;};
+  const signIn=async(username)=>{
+    assert.equal(await runtime.redeem(f.registry.issueInvite(f.owner.userId).invite,username,password),true);
+    assert.match(state().recoveryCode,/^[A-Za-z0-9_-]{43}$/);
+    runtime.acknowledgeRecovery();assert.equal(state().recoveryCode,undefined);
+    assert.equal(await runtime.login(username,password),true);
+    assert.equal(state().account.connectionStatus,"unconnected");assert.equal(runtime.ready(),false);
+    return state().account.accountId;
+  };
+  const authorize=async(profile,label,deny=false)=>{
+    const institution=state().institutions.find(i=>i.id==="fixture");
+    let callback;
+    assert.equal(await runtime.begin(institution,async url=>{
+      const u=new URL(url);assert.equal(u.origin,origin);assert.equal(u.pathname,"/login/oauth2/auth");
+      callback=await f.cb(u.searchParams.get("state"),deny?{error:"access_denied"}:{code:p.issue(profile,label)});
+    }),true);
+    assert.equal(callback.status,200);
+    assert.equal(await runtime.check(),true);
+  };
+  const a=await signIn("mobile-a");
+  await authorize("91","Mobile-A",true);assert.equal(state().account.oauthAttempt.state,"denied");
+  await authorize("91","Mobile-A");assert.equal(state().account.connectionStatus,"connected");
+  assert.equal(state().account.academicSyncStatus,"required");
+  p.flags.paging=true;
+  assert.equal(await runtime.sync(["today","pending"]),true);assert.equal(runtime.ready(),true);
+  const first=store().getState();
+  assert.equal(first.views.today.snapshot.data.items[0].title,"Mobile-A-extra");
+  assert.equal(first.views.pending.snapshot.data.page.total,2);
+  assert.equal(first.status.data.accountId,a);
+  const providerCalls=p.calls.length;
+  await store().load("week");await store().load("saved");
+  assert.equal(store().getState().views.saved.snapshot.data.page.total,0);
+  assert.equal(p.calls.length,providerCalls);
+  await store().load("pending",false,1);
+  const prefix=store().getState().views.pending.snapshot;
+  assert.equal(prefix.data.page.nextOffset,1);
+  const pageGate={enter:deferred(),leave:deferred()};gate=pageGate;
+  const pending=store().load("pending",true);await pageGate.enter.promise;
+  store().cancel("pending");pageGate.leave.resolve();await pending;
+  assert.deepEqual(store().getState().views.pending.snapshot,prefix);
+  // Same account resync produces a different generation even if content is unchanged.
+  tick();assert.equal(await runtime.sync(),true);
+  const conflict=await client.academic.activities({view:"pending",limit:1,offset:1,revision:prefix.data.page.revision});
+  assert.equal(conflict.status,409);
+  await store().load("pending");
+  assert.equal(store().getState().views.pending.snapshot.data.accountId,a);
+  // A late response cannot appear after local sign-out and B login.
+  const late={enter:deferred(),leave:deferred()};gate=late;
+  const oldStore=store(),delayed=oldStore.load("week");await late.enter.promise;
+  assert.equal(await runtime.signOut(),true);
+  assert.equal(runtime.ready(),false);
+  assert.equal(oldStore.getState().views.pending.snapshot,undefined);
+  tick();const b=await signIn("mobile-b");assert.notEqual(a,b);
+  // Reusing A's verified Canvas identity is denied by the real registry.
+  let mismatch;
+  const institution=state().institutions[0];
+  assert.equal(await runtime.begin(institution,async url=>{
+    mismatch=await f.cb(new URL(url).searchParams.get("state"),{code:p.issue("91","Wrong")});
+  }),true);
+  assert.equal(mismatch.status,503);assert.equal(state().account.oauthAttempt.state,"failed");
+  await authorize("92","Mobile-B");
+  assert.equal(await runtime.sync(["today","pending"]),true);
+  late.leave.resolve();await delayed;
+  assert.equal(store().getState().views.pending.snapshot.data.accountId,b);
+  assert.equal(store().getState().views.pending.snapshot.data.items.find(i=>i.key==="42:101").title,"Mobile-B");
+  assert.equal(store().getState().views.today.snapshot.data.items[0].title,"Mobile-B-extra");
+  assert.equal(oldStore.getState().views.week.snapshot,undefined);
+  // Clock expiry hides cached content; preemptive rotation is serialized.
+  f.clock.at+=15*60000;tick();runtime.tick();
+  assert.equal(store().getState().views.pending.snapshot,undefined);
+  const oldToken=storage.get().accessToken;
+  const before=refreshCalls;await Promise.all([client.renew(),client.renew()]);
+  assert.equal(refreshCalls,before+1);assert.notEqual(storage.get().accessToken,oldToken);
+  assert.equal((await f.req("/v1/activities",{token:oldToken})).status,401);
+  assert.equal(await runtime.sync("pending"),true);
+  p.flags.partial=true;tick();
+  assert.equal(await runtime.sync("pending"),false);
+  assert.equal(runtime.ready(),false);assert.equal(store().getState().views.pending.snapshot,undefined);
+  assert.equal(state().account.academicSyncStatus,"failed");
+  p.flags.partial=false;p.flags.empty=true;
+  assert.equal(await runtime.sync("pending"),true);
+  assert.equal(store().getState().views.pending.snapshot.data.page.total,0);
+  assert.equal(store().getState().views.pending.snapshot.data.items.length,0);
+  // Lose the actual refresh response after the server rotated it; no replay.
+  loseRefresh=true;const beforeLoss=refreshCalls;
+  await assert.rejects(client.renew(),{code:"OFFLINE"});
+  assert.equal(refreshCalls,beforeLoss+1);assert.equal(storage.get(),undefined);
+  assert.equal(runtime.ready(),false);assert.equal(store().getState().views.pending.snapshot,undefined);
+  assert.ok(readCalls>0);
+  loseRefresh=false;tick();
+  assert.equal(await runtime.login("mobile-b",password),true);
+  const revoked=storage.get();
+  assert.equal((await f.post("/v1/auth/logout",revoked.accessToken)).status,200);
+  await assert.rejects(client.checkAccount(),{code:"UNAUTHENTICATED"});
+  assert.equal(storage.get(),undefined);assert.equal(runtime.ready(),false);
 });

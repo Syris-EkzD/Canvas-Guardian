@@ -73,22 +73,29 @@ function createClient(origin:string,transport:Transport,now:()=>number,storage:S
     epoch++;account=undefined;storage.clear();rotation=undefined;
     for(const c of controllers)c.abort();controllers.clear();emit();
   }
-  async function request(path:string,method:'GET'|'POST',body?:Record<string,string>,access?:string):Promise<Result>{
+  async function request(path:string,method:'GET'|'POST',body?:Record<string,string>,access?:string,signal?:AbortSignal):Promise<Result>{
     const url=origin+path,controller=new AbortController();controllers.add(controller);
-    const timeout=setTimeout(()=>controller.abort(),method==='POST'&&path==='/v1/canvas/sync'?65000:20000);
+    const abort=()=>controller.abort();
+    if(signal?.aborted)abort();else signal?.addEventListener('abort',abort,{once:true});
+    const timeout=setTimeout(abort,method==='POST'&&path==='/v1/canvas/sync'?65000:20000);
+    let rejectAbort:()=>void=()=>{};
+    const interrupted=new Promise<never>((_,reject)=>{rejectAbort=()=>reject(new DemoError('OFFLINE'));});
+    controller.signal.addEventListener('abort',rejectAbort,{once:true});
     try{
-      const res=await transport(url,{method,headers:{Accept:'application/json',...(access?{Authorization:'Bearer '+access}:{}),...(body?{'Content-Type':'application/json'}:{})},
-        ...(body?{body:JSON.stringify(body)}:{}),signal:controller.signal,redirect:'error',credentials:'omit'});
+      if(controller.signal.aborted)throw new DemoError('OFFLINE');
+      const res=await Promise.race([interrupted,transport(url,{method,headers:{Accept:'application/json',...(access?{Authorization:'Bearer '+access}:{}),...(body?{'Content-Type':'application/json'}:{})},
+        ...(body?{body:JSON.stringify(body)}:{}),signal:controller.signal,redirect:'error',credentials:'omit'})]);
       if(res.redirected||res.url!==url||res.status>=300&&res.status<400) return protocol();
+      if(res.status===401||res.status===403)return {status:res.status,body:undefined};
       const len=res.headers.get('content-length');
       if(len!==null&&(!/^\d+$/.test(len)||Number(len)>1048576))return protocol();
       if(!res.headers.get('content-type')?.toLowerCase().startsWith('application/json'))return protocol();
-      const raw=await res.text();if(raw.length>1048576)return protocol();
+      const raw=await Promise.race([interrupted,res.text()]);if(raw.length>1048576)return protocol();
       let parsed:unknown;try{parsed=JSON.parse(raw);}catch{return protocol();}
       const retry=res.headers.get('retry-after');
       return {status:res.status,body:parsed,...(retry&&/^\d+$/.test(retry)?{retryAfter:Number(retry)}:{})};
     }catch(error){throw error instanceof DemoError?error:new DemoError('OFFLINE');}
-    finally{clearTimeout(timeout);controllers.delete(controller);}
+    finally{clearTimeout(timeout);signal?.removeEventListener('abort',abort);controller.signal.removeEventListener('abort',rejectAbort);controllers.delete(controller);}
   }
   function fence(ticket:number){if(ticket!==epoch)throw new DemoError('UNAUTHENTICATED');}
   async function renew(){
@@ -107,21 +114,23 @@ function createClient(origin:string,transport:Transport,now:()=>number,storage:S
     rotation=task;
     try{await task;}finally{if(rotation===task)rotation=undefined;}
   }
-  async function authenticated(path:string,method:'GET'|'POST',body?:Record<string,string>):Promise<Result>{
+  async function authenticated(path:string,method:'GET'|'POST',body?:Record<string,string>,signal?:AbortSignal):Promise<Result>{
     const ticket=epoch;
     if(rotation)await rotation;
     fence(ticket);
     let current=storage.get();
     if(!current)throw new DemoError('UNAUTHENTICATED');
     if(Date.parse(current.accessExpiresAt)<=now()){await renew();fence(ticket);current=storage.get()!;}
-    let result=await request(path,method,body,current.accessToken);fence(ticket);
+    if(signal?.aborted)throw new DemoError('OFFLINE');
+    let result=await request(path,method,body,current.accessToken,signal);fence(ticket);
+    if(signal?.aborted)throw new DemoError('OFFLINE');
     if(result.status===401&&method==='GET'){
       // If a concurrent read already rotated the token, use the current one.
       if(storage.get()?.accessToken===current.accessToken)await renew();
       else if(rotation)await rotation;
       fence(ticket);
       const next=storage.get();if(!next)throw new DemoError('UNAUTHENTICATED');
-      result=await request(path,method,body,next.accessToken);fence(ticket);
+      result=await request(path,method,body,next.accessToken,signal);fence(ticket);
     }
     if(result.status===401||result.status===403){clear();}
     return result;
@@ -162,7 +171,7 @@ function createClient(origin:string,transport:Transport,now:()=>number,storage:S
     catch{return false;}
   }
   const academic:FixtureClient={
-    activities:(q:Query)=>authenticated('/v1/activities?'+new URLSearchParams({view:q.view,limit:String(q.limit),offset:String(q.offset),...(q.revision?{revision:q.revision}:{})}).toString(),'GET'),
+    activities:(q:Query,signal?:AbortSignal)=>authenticated('/v1/activities?'+new URLSearchParams({view:q.view,limit:String(q.limit),offset:String(q.offset),...(q.revision?{revision:q.revision}:{})}).toString(),'GET',undefined,signal),
     status:()=>authenticated('/v1/status','GET'),
   };
   async function institutions(){return institutionDto(responseBody(await authenticated('/v1/canvas/institutions','GET')));}

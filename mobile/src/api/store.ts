@@ -22,6 +22,8 @@ export function createStore(initialClient?: FixtureClient, policy?:AuthStorePoli
   let state: State = {scenario:'normal',views:initialViews(),status:{busy:false,stale:false},retryUntil:0};
   let client = initialClient ?? createFixtureClient();
   let epoch = 0, statusRequest = 0;
+  const inFlight:Partial<Record<View,AbortController>>={};
+  const abortAll=()=>{for(const v of views){inFlight[v]?.abort();delete inFlight[v];}};
   const requests: Record<View,number> = {today:0,week:0,pending:0,saved:0};
   const listeners = new Set<() => void>();
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -29,16 +31,17 @@ export function createStore(initialClient?: FixtureClient, policy?:AuthStorePoli
   const put = (view: View, value: ViewState) => set({...state,views:{...state.views,[view]:value}});
   function cancel(view: View) {
     requests[view]++;
+    inFlight[view]?.abort();delete inFlight[view];
     const old = state.views[view];
     // Cancel publication, not validated visible data. Only successful full loads update complete.
     if (old.busy) put(view,{...old,busy:false});
   }
   function clear() {
-    epoch++;clearTimeout(retryTimer);
+    epoch++;abortAll();clearTimeout(retryTimer);
     set({...state,views:initialViews(),status:{busy:false,stale:false},locked:undefined,retryUntil:0});
   }
   function lock(error: DemoError) {
-    epoch++;
+    epoch++;abortAll();
     clearTimeout(retryTimer);
     set({...state,views:initialViews(),status:{busy:false,stale:false},locked:error,retryUntil:0});
     policy?.onLock(error);
@@ -71,6 +74,8 @@ export function createStore(initialClient?: FixtureClient, policy?:AuthStorePoli
     if (more && (!previous || previous.data.page.nextOffset === null || old.stale || old.error)) return;
     const limit = limitOverride ?? (more ? previous!.data.page.limit : ['paging','conflict','conflict-twice','duplicate'].includes(state.scenario)?2:50);
     const ticket = ++requests[view], generation = epoch;
+    const controller=policy?new AbortController():undefined;
+    if(controller)inFlight[view]=controller;
     const valid = () => generation === epoch && requests[view] === ticket;
     put(view,{...old,snapshot:previous ?? old.complete,busy:true,stale:!more&&!!old.complete,error:undefined});
     try {
@@ -79,7 +84,7 @@ export function createStore(initialClient?: FixtureClient, policy?:AuthStorePoli
       let prefix = previous;
       let page: ActivityPage;
       try {
-        page = parsePage(await client.activities({view,limit,offset,revision}),{view,limit,offset,revision});
+        page = parsePage(await client.activities({view,limit,offset,revision},controller?.signal),{view,limit,offset,revision});
       } catch (error) {
         if (!valid()) {
           const e = asError(error);
@@ -90,7 +95,7 @@ export function createStore(initialClient?: FixtureClient, policy?:AuthStorePoli
         // Discard partial prefix, restart once at zero; a second failure is surfaced.
         prefix = undefined; offset = 0; revision = undefined;
         put(view,{snapshot:old.complete,complete:old.complete,busy:true,stale:!!old.complete});
-        page = parsePage(await client.activities({view,limit,offset}),{view,limit,offset});
+        page = parsePage(await client.activities({view,limit,offset},controller?.signal),{view,limit,offset});
       }
       if (!valid()) return;
       if (prefix) {
@@ -117,7 +122,7 @@ export function createStore(initialClient?: FixtureClient, policy?:AuthStorePoli
       throttle(e);
       const complete=policy&&(!policy.sessionValid()||!old.complete||now()-old.complete.retrievedAt>=RETENTION)?undefined:old.complete;
       put(view,{snapshot:complete,complete,busy:false,stale:!!complete,error:e});
-    }
+    }finally{if(controller&&inFlight[view]===controller)delete inFlight[view];}
   }
   async function loadStatus() {
     if (state.locked || state.retryUntil > Date.now() || state.status.busy) return;
@@ -151,7 +156,7 @@ export function createStore(initialClient?: FixtureClient, policy?:AuthStorePoli
       const elapsed=(s:Snapshot)=>now()-s.retrievedAt;
       const expired=(s:Snapshot)=>elapsed(s)>=RETENTION||elapsed(s)<0;
       if((snap&&expired(snap))||(complete&&expired(complete))){next[view]={...old,snapshot:snap&&!expired(snap)?snap:undefined,complete:complete&&!expired(complete)?complete:undefined,stale:!!snap&&!expired(snap)};changed=true;}
-      else if(snap&&!old.stale&&Date.parse(snap.data.evaluatedAt)-Date.parse(snap.data.freshness.fetchedAt)+elapsed(snap)>=60000){next[view]={...old,stale:true};changed=true;}
+      else if(snap&&!old.stale&&Date.parse(snap.data.evaluatedAt)-Date.parse(snap.data.freshness.fetchedAt)+elapsed(snap)>=60000){next[view]={...old,snapshot:complete,stale:!!complete};changed=true;}
     }
     if(changed)set({...state,views:next});
   }

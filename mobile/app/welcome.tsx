@@ -27,7 +27,7 @@ export default function Welcome(){
           setPassword('');setInvite('');void task;
         }}/>
         <Button label={redeem?'Use existing account':'I have an invite'} disabled={s.busy} onPress={()=>{setRedeem(!redeem);setPassword('');setInvite('');}}/>
-      </Card>:<Copy>No trusted Guardian HTTPS origin configured in this build. Authenticated access is unavailable.</Copy>}
+      </Card>:<Copy>Native authenticated access is disabled in this synthetic build pending verified HTTPS and non-replaying transport. Use the isolated demo.</Copy>}
       <Button label="Open isolated synthetic demo" disabled={s.busy} onPress={()=>runtime.demoMode()}/>
       {s.error&&<Notice error={s.error}/>}
       {s.notice&&<Copy>{s.notice}</Copy>}

@@ -75,6 +75,8 @@ export function createMobileRuntime(client?:AuthClient,now=Date.now,initialMode:
       const c=requireClient(),ticket=flow;await c.begin(i,launch);
       if(ticket!==flow)return;
       set({notice:'Authorization started. Return to Guardian and check connection status.'});
+      // Pending status is explicit even if the user has not finished browser consent.
+      await c.checkAccount();
     });
   }
   async function action(kind:'resume'|'cancel'|'refresh'|'disconnect'){
