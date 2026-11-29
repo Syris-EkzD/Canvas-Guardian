@@ -424,7 +424,7 @@ test("explicit registry migration preserves an existing P1 binding, academic gen
   assert.equal(r.connection(principal).connectionStatus,"reauthorization");
   code(()=>r.resolveAcademic(principal),"ACCOUNT_UNVERIFIED");
   const state=new URL(r.canvas.start(principal,"fixture").authorizationUrl).searchParams.get("state");
-  await r.canvas.callback({state,code:p.issue("71","P2 updated")});
+  await r.canvas.callback({state,code:p.issue("71","P2-updated")});
   const inspect=()=>{const d=openAccount(root,bound);try{return {
     generation:d.prepare("SELECT generation FROM guardian_sync").get().generation,
     draft:d.prepare("SELECT body FROM ai_drafts WHERE id=?").get(draft).body,
