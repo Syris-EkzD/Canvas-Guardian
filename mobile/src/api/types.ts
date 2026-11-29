@@ -21,6 +21,6 @@ export type Status = {
 };
 export type Query = { view: View; limit: number; offset: number; revision?: string };
 export type Result = { status: number; body: unknown; retryAfter?: number };
-export type FixtureClient = { activities: (query: Query, signal?:AbortSignal) => Promise<Result>; status: () => Promise<Result> };
+export type FixtureClient = { activities: (query: Query, signal?:AbortSignal) => Promise<Result>; status: (signal?:AbortSignal) => Promise<Result> };
 export const ACCOUNT = '00000000-0000-4000-8000-000000000001';
 export const CLOCK = '2026-11-27T11:00:00.000Z';

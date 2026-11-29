@@ -1,7 +1,7 @@
 import { Stack } from 'expo-router';
 import { DarkTheme, DefaultTheme, ThemeProvider } from 'expo-router/react-navigation';
 import { StatusBar } from 'expo-status-bar';
-import { useColorScheme } from 'react-native';
+import { AppState,useColorScheme } from 'react-native';
 import {useEffect,useState} from 'react';
 import {createMobileRuntime} from '../src/api/runtime.ts';
 import {RuntimeProvider,useRuntime,useRuntimeState} from '../src/runtime-ui';
@@ -14,7 +14,7 @@ import { usePalette } from '../src/ui';
 function makeRuntime(){return createMobileRuntime();}
 export default function Layout(){
   const [runtime]=useState(makeRuntime);
-  useEffect(()=>{const timer=setInterval(runtime.tick,1000);return ()=>clearInterval(timer);},[runtime]);
+  useEffect(()=>{const timer=setInterval(runtime.tick,1000);const sub=AppState.addEventListener('change',next=>{if(next==='active')runtime.tick();});return ()=>{clearInterval(timer);sub.remove();};},[runtime]);
   return <RuntimeProvider runtime={runtime}><RootStack/></RuntimeProvider>;
 }
 function RootStack() {

@@ -122,6 +122,7 @@ function createClient(origin:string,transport:Transport,now:()=>number,storage:S
     if(!current)throw new DemoError('UNAUTHENTICATED');
     if(Date.parse(current.accessExpiresAt)<=now()){await renew();fence(ticket);current=storage.get()!;}
     if(signal?.aborted)throw new DemoError('OFFLINE');
+    let used=current;
     let result=await request(path,method,body,current.accessToken,signal);fence(ticket);
     if(signal?.aborted)throw new DemoError('OFFLINE');
     if(result.status===401&&method==='GET'){
@@ -130,9 +131,10 @@ function createClient(origin:string,transport:Transport,now:()=>number,storage:S
       else if(rotation)await rotation;
       fence(ticket);
       const next=storage.get();if(!next)throw new DemoError('UNAUTHENTICATED');
-      result=await request(path,method,body,next.accessToken,signal);fence(ticket);
+      used=next;result=await request(path,method,body,next.accessToken,signal);fence(ticket);
     }
     if(result.status===401||result.status===403){clear();}
+    else if(result.status>=200&&result.status<300&&method==='GET'&&(Date.parse(used.accessExpiresAt)<=now()||Date.parse(used.refreshExpiresAt)<=now()))throw new DemoError('ACCESS_EXPIRED');
     return result;
   }
   async function checkAccount(){
@@ -143,7 +145,7 @@ function createClient(origin:string,transport:Transport,now:()=>number,storage:S
       if(account&&(next.accountId!==account.accountId||next.userId!==account.userId)){clear();throw new DemoError('ACCOUNT_MISMATCH');}
       account=next;emit();return next;
     }catch(error){
-      if(ticket===epoch&&error instanceof DemoError&&error.code!=='OFFLINE'&&error.code!=='RATE_LIMITED')clear();
+      if(ticket===epoch&&error instanceof DemoError&&error.code!=='OFFLINE'&&error.code!=='RATE_LIMITED'&&error.code!=='ACCESS_EXPIRED')clear();
       throw error;
     }
   }
@@ -172,7 +174,7 @@ function createClient(origin:string,transport:Transport,now:()=>number,storage:S
   }
   const academic:FixtureClient={
     activities:(q:Query,signal?:AbortSignal)=>authenticated('/v1/activities?'+new URLSearchParams({view:q.view,limit:String(q.limit),offset:String(q.offset),...(q.revision?{revision:q.revision}:{})}).toString(),'GET',undefined,signal),
-    status:()=>authenticated('/v1/status','GET'),
+    status:(signal?:AbortSignal)=>authenticated('/v1/status','GET',undefined,signal),
   };
   async function institutions(){return institutionDto(responseBody(await authenticated('/v1/canvas/institutions','GET')));}
   async function begin(institution:Institution,launch:(url:string)=>Promise<void>){

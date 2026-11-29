@@ -1,12 +1,13 @@
 import { useLocalSearchParams } from 'expo-router';
-import {useRuntimeState} from '../../src/runtime-ui';
+import {useRuntime,useRuntimeState} from '../../src/runtime-ui';
 import { views } from '../../src/api/types.ts';
 import { Copy, Fresh, Notice, Screen, date, localStatus, useDemo } from '../../src/ui';
 
 export default function ActivitySummary() {
   const params=useLocalSearchParams<{key:string;view:string;epoch?:string}>();
   const s=useDemo(), runtime=useRuntimeState(), view=views.find(v=>v===params.view);
-  const validRoute=runtime.mode==='demo'||runtime.mode==='authenticated'&&params.epoch===String(runtime.routeEpoch);
+  const controller=useRuntime();
+  const validRoute=runtime.mode==='demo'||runtime.mode==='authenticated'&&controller.ready()&&params.epoch===String(runtime.routeEpoch);
   const source=view?s.views[view]:undefined;
   const snap=source?.snapshot;
   const item=validRoute?snap?.data.items.find(a=>a.key===params.key):undefined;

@@ -6,32 +6,42 @@ import type {View} from './types.ts';
 type Store=ReturnType<typeof createStore>;
 type RuntimeState={mode:'welcome'|'demo'|'authenticated';store:Store;account?:Account;hasSession:boolean;busy:boolean;error?:DemoError;notice?:string;institutions:Institution[];recoveryCode?:string;routeEpoch:number;configured:boolean};
 const unavailable=()=>Promise.reject(new DemoError('UNAUTHENTICATED'));
-const makeBlank=()=>createStore({activities:unavailable,status:unavailable});
+const makeBlank=()=>{const store=createStore({activities:unavailable,status:unavailable});store.retire();return store;};
 const eligible=(a:Account|undefined)=>a?.connectionStatus==='connected'&&a.academicSyncStatus==='success';
 const safe=(e:unknown)=>e instanceof DemoError?e:new DemoError('PROTOCOL');
 
 export function createMobileRuntime(client?:AuthClient,now=Date.now,initialMode:RuntimeState['mode']='welcome'){
   let state:RuntimeState={mode:initialMode,store:initialMode==='demo'?demo:makeBlank(),hasSession:false,busy:false,institutions:[],routeEpoch:0,configured:!!client};
-  let flow=0,refresh:Promise<boolean>|undefined,expectedAccount:string|undefined;
+  let flow=0,refresh:Promise<boolean>|undefined,expectedAccount:string|undefined,blocked=false;
   const listeners=new Set<()=>void>();
   const set=(patch:Partial<RuntimeState>)=>{state={...state,...patch};listeners.forEach(fn=>fn());};
-  const resetStore=()=>{state.store.clear();set({store:makeBlank(),routeEpoch:state.routeEpoch+1});};
+  const resetStore=()=>{if(state.mode==='demo')state.store.clear();else state.store.retire();set({store:makeBlank(),routeEpoch:state.routeEpoch+1});};
+  function block(){
+    blocked=true;resetStore();set({account:undefined});
+  }
   function reconcile(){
     if(state.mode!=='authenticated'||!client)return;
     const a=client.getAccount(),old=state.account,session=client.hasSession();
+    if(!session){block();set({hasSession:false,institutions:[]});return;}
+    if(blocked){set({hasSession:session});return;}
+    if(!client.sessionValid()){block();set({hasSession:session,error:new DemoError('ACCESS_EXPIRED')});return;}
     if(!a||!eligible(a)||!old||!eligible(old)||old.accountId!==a.accountId||old.bindingRevision!==a.bindingRevision){
       resetStore();
       if(a&&eligible(a)&&a.canvasOrigin)set({store:createStore(client.academic,{accountId:a.accountId,origin:a.canvasOrigin,now,
         sessionValid:client.sessionValid,onLock(error){
           if(['UNAUTHENTICATED','FORBIDDEN','ACCOUNT_MISMATCH'].includes(error.code))client.clear();
-          else {resetStore();set({account:undefined,error});}
+          else {block();set({error});}
         }})});
     }
     set({account:a,hasSession:session});
   }
+  function acceptAccount(){
+    if(!client?.sessionValid())throw new DemoError('ACCESS_EXPIRED');
+    blocked=false;reconcile();
+  }
   client?.subscribe(reconcile);
   function welcome(){
-    flow++;expectedAccount=undefined;refresh=undefined;resetStore();
+    flow++;expectedAccount=undefined;refresh=undefined;blocked=false;resetStore();
     set({mode:'welcome',account:undefined,hasSession:false,busy:false,error:undefined,notice:undefined,institutions:[],recoveryCode:undefined});
     client?.clear();
   }
@@ -59,42 +69,52 @@ export function createMobileRuntime(client?:AuthClient,now=Date.now,initialMode:
     if(state.recoveryCode)return false;
     return run(async()=>{
       const c=requireClient(),ticket=flow;
-      set({mode:'authenticated'});await c.login(username,password,expectedAccount);
+      block();set({mode:'authenticated'});await c.login(username,password,expectedAccount);
       if(ticket!==flow)return;expectedAccount=undefined;
-      reconcile();const institutions=await c.institutions();if(ticket===flow)set({institutions});
+      acceptAccount();const institutions=await c.institutions();if(ticket===flow)set({institutions});
     });
   }
   async function check(){
     return run(async()=>{
-      const ticket=flow,c=requireClient();await c.checkAccount();
-      if(ticket!==flow)return;reconcile();const institutions=await c.institutions();if(ticket===flow)set({institutions});
+      const ticket=flow,c=requireClient();block();await c.checkAccount();
+      if(ticket!==flow)return;acceptAccount();const institutions=await c.institutions();if(ticket===flow)set({institutions});
     });
   }
   async function begin(i:Institution,launch:(url:string)=>Promise<void>){
     return run(async()=>{
-      const c=requireClient(),ticket=flow;await c.begin(i,launch);
+      const c=requireClient(),ticket=flow;block();await c.begin(i,launch);
       if(ticket!==flow)return;
       set({notice:'Authorization started. Return to Guardian and check connection status.'});
       // Pending status is explicit even if the user has not finished browser consent.
-      await c.checkAccount();
+      await c.checkAccount();if(ticket===flow)acceptAccount();
     });
   }
   async function action(kind:'resume'|'cancel'|'refresh'|'disconnect'){
     return run(async()=>{
       const c=requireClient(),ticket=flow;
-      if(kind!=='cancel'){resetStore();set({account:undefined});}
+      block();
       try{const b=await c.action(kind);if(ticket!==flow)return;
         if(kind==='disconnect')set({notice:'Disconnected locally. Provider revocation: '+String(b.upstreamRevocation)});
-      }finally{if(ticket===flow&&c.hasSession())await c.checkAccount();}
+      }finally{if(ticket===flow&&c.hasSession()){await c.checkAccount();if(ticket===flow)acceptAccount();}}
     });
   }
   async function sync(view?:View|View[]){
     if(!refresh){
       const ticket=flow;
       const promise=run(async()=>{
-        const c=requireClient();state.store.clear();set({routeEpoch:state.routeEpoch+1});
-        try{await c.action('sync');}finally{if(ticket===flow&&c.hasSession())await c.checkAccount();}
+        const c=requireClient();block();
+        // A lost mutation response is ambiguous, even if an immediate metadata read
+        // still shows the previous success. Only a separate explicit check recovers.
+        try{await c.action('sync');}catch(error){
+          if(ticket===flow&&c.hasSession()){
+            try{const a=await c.checkAccount();if(ticket===flow&&!eligible(a)&&c.sessionValid())acceptAccount();}catch{/* remain blocked */}
+          }
+          throw error;
+        }
         if(ticket!==flow)return;
+        await c.checkAccount();
+        if(ticket!==flow)return;
+        acceptAccount();
         if(!eligible(state.account))throw new DemoError('SNAPSHOT_UNAVAILABLE');
         set({notice:'Academic synchronization completed.'});
       });
@@ -102,7 +122,7 @@ export function createMobileRuntime(client?:AuthClient,now=Date.now,initialMode:
       void promise.finally(()=>{if(refresh===promise)refresh=undefined;});
     }
     const ticket=flow,ok=await refresh;
-    if(ok&&ticket===flow&&eligible(state.account)&&view){
+    if(ok&&ticket===flow&&!blocked&&eligible(state.account)&&view){
       const store=state.store;
       await Promise.all((Array.isArray(view)?view:[view]).map(v=>store.load(v)));
       if(Array.isArray(view)&&ticket===flow)await store.loadStatus();
@@ -111,7 +131,7 @@ export function createMobileRuntime(client?:AuthClient,now=Date.now,initialMode:
   }
   async function signOut(){
     const c=client;const task=c?.logout();
-    flow++;expectedAccount=undefined;refresh=undefined;resetStore();
+    flow++;expectedAccount=undefined;refresh=undefined;blocked=false;resetStore();
     set({mode:'welcome',account:undefined,hasSession:false,busy:false,error:undefined,notice:undefined,institutions:[],recoveryCode:undefined});
     const ticket=flow;
     const confirmed=await task??false;
@@ -119,6 +139,9 @@ export function createMobileRuntime(client?:AuthClient,now=Date.now,initialMode:
     return confirmed;
   }
   return {getState:()=>state,subscribe:(fn:()=>void)=>{listeners.add(fn);return ()=>{listeners.delete(fn);};},welcome,demoMode,redeem,acknowledgeRecovery,login,check,begin,action,sync,signOut,
-    tick:()=>state.store.tick(),ready:()=>state.mode==='demo'||state.mode==='authenticated'&&eligible(state.account)&&state.hasSession};
+    tick:()=>{
+      state.store.tick();
+      if(state.mode==='authenticated'&&state.account&&!client?.sessionValid()){block();set({error:new DemoError('ACCESS_EXPIRED')});}
+    },ready:()=>state.mode==='demo'||state.mode==='authenticated'&&!blocked&&eligible(state.account)&&state.hasSession&&!!client?.sessionValid()};
 }
 export type MobileRuntime=ReturnType<typeof createMobileRuntime>;
