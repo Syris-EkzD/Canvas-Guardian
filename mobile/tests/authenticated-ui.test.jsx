@@ -75,8 +75,7 @@ const press=async name=>{await act(async()=>{fireEvent.press(screen.getByRole('b
 const input=(label,value)=>fireEvent.changeText(screen.getByLabelText(label),value);
 async function login(username='a'){input('Username',username);input('Password','synthetic-password');await press('Sign in');}
 async function connected(f,rendered){await login();f.connect();await press('Check connection status');await press('Synchronize academic data');expect(f.runtime.ready()).toBe(true);switchScreen(rendered,f,Home);await waitFor(()=>expect(screen.getAllByText('Account A activity').length).toBeGreaterThan(0));}
-beforeEach(()=>{jest.clearAllMocks();useLocalSearchParams.mockReturnValue({view:'pending'});jest.spyOn(Linking,'openURL').mockResolvedValue(undefined);});
-afterEach(()=>jest.restoreAllMocks());
+beforeEach(()=>{jest.restoreAllMocks();jest.clearAllMocks();useLocalSearchParams.mockReturnValue({view:'pending'});jest.spyOn(Linking,'openURL').mockResolvedValue(undefined);});
 
 test('R1-C: Welcome invite, recovery acknowledgment, login, OAuth denial/restart and explicit sync',async()=>{
   const f=fixture(),rendered=mount(f,Welcome);

@@ -12,7 +12,7 @@ const safe=(e:unknown)=>e instanceof DemoError?e:new DemoError('PROTOCOL');
 
 export function createMobileRuntime(client?:AuthClient,now=Date.now,initialMode:RuntimeState['mode']='welcome'){
   let state:RuntimeState={mode:initialMode,store:initialMode==='demo'?demo:makeBlank(),hasSession:false,busy:false,institutions:[],routeEpoch:0,configured:!!client};
-  let flow=0,refresh:Promise<boolean>|undefined,expectedAccount:string|undefined,blocked=false;
+  let flow=0,refresh:Promise<boolean>|undefined,expectedAccount:string|undefined,blocked=false,syncEpoch=0;
   const listeners=new Set<()=>void>();
   const set=(patch:Partial<RuntimeState>)=>{state={...state,...patch};listeners.forEach(fn=>fn());};
   const resetStore=()=>{if(state.mode==='demo')state.store.clear();else state.store.retire();set({store:makeBlank(),routeEpoch:state.routeEpoch+1});};
@@ -49,9 +49,16 @@ export function createMobileRuntime(client?:AuthClient,now=Date.now,initialMode:
     welcome();demo.setScenario('normal');
     set({mode:'demo',store:demo});
   }
-  async function run(work:()=>Promise<void>){
+  async function run(work:()=>Promise<void>,blockReads=false){
     if(state.busy)return false;
-    const ticket=flow;set({busy:true,error:undefined,notice:undefined});
+    const ticket=flow;
+    if(blockReads){
+      blocked=true;
+      // Set internal busy before retiring: even a synchronous store subscriber
+      // cannot re-enter an account operation during admission.
+      state={...state,busy:true,error:undefined,notice:undefined};
+      block();
+    }else set({busy:true,error:undefined,notice:undefined});
     try{await work();return ticket===flow;}
     catch(e){if(ticket===flow)set({error:safe(e)});return false;}
     finally{if(ticket===flow)set({busy:false});}
@@ -100,9 +107,11 @@ export function createMobileRuntime(client?:AuthClient,now=Date.now,initialMode:
   }
   async function sync(view?:View|View[]){
     if(!refresh){
+      if(state.busy)return false;
+      syncEpoch++;
       const ticket=flow;
       const promise=run(async()=>{
-        const c=requireClient();block();
+        const c=requireClient();
         // A lost mutation response is ambiguous, even if an immediate metadata read
         // still shows the previous success. Only a separate explicit check recovers.
         try{await c.action('sync');}catch(error){
@@ -117,12 +126,12 @@ export function createMobileRuntime(client?:AuthClient,now=Date.now,initialMode:
         acceptAccount();
         if(!eligible(state.account))throw new DemoError('SNAPSHOT_UNAVAILABLE');
         set({notice:'Academic synchronization completed.'});
-      });
+      },true);
       refresh=promise;
       void promise.finally(()=>{if(refresh===promise)refresh=undefined;});
     }
-    const ticket=flow,ok=await refresh;
-    if(ok&&ticket===flow&&!blocked&&eligible(state.account)&&view){
+    const ticket=flow,operation=syncEpoch,ok=await refresh;
+    if(ok&&ticket===flow&&operation===syncEpoch&&!blocked&&eligible(state.account)&&view){
       const store=state.store;
       await Promise.all((Array.isArray(view)?view:[view]).map(v=>store.load(v)));
       if(Array.isArray(view)&&ticket===flow)await store.loadStatus();

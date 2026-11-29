@@ -643,10 +643,14 @@ test("P3 actual mobile client and store: invite, OAuth, explicit sync, cancellat
   const {createLoopbackTestClient,memorySessionStorage}=await import("../mobile/src/api/auth-client.ts");
   const {createMobileRuntime}=await import("../mobile/src/api/runtime.ts");
   const f=await fixture(t),{p}=f,storage=memorySessionStorage();
-  let gate,loseRefresh=false,refreshCalls=0,readCalls=0;
+  let gate,preSync,loseStatus=false,loseSync=false,loseRefresh=false,refreshCalls=0,readCalls=0;
   const transport=async(url,options)=>{
     assert.equal(new URL(url).origin,f.baseUrl());assert.equal(options.redirect,"error");assert.equal(options.credentials,"omit");
-    const response=await fetch(url,options),path=new URL(url).pathname;
+    const path=new URL(url).pathname;
+    if(path==="/v1/canvas/sync"&&preSync){const pending=preSync;preSync=undefined;pending.enter.resolve();await pending.leave.promise;}
+    const response=await fetch(url,options);
+    if(path==="/v1/account"&&loseStatus){await response.text();throw Error("synthetic lost status");}
+    if(path==="/v1/canvas/sync"&&loseSync){await response.text();throw Error("synthetic lost sync");}
     if(path==="/v1/auth/refresh"){refreshCalls++;if(loseRefresh){await response.text();throw Error("synthetic lost response");}}
     if(path==="/v1/activities"){
       readCalls++;
@@ -698,7 +702,14 @@ test("P3 actual mobile client and store: invite, OAuth, explicit sync, cancellat
   store().cancel("pending");pageGate.leave.resolve();await pending;
   assert.deepEqual(store().getState().views.pending.snapshot,prefix);
   // Same account resync produces a different generation even if content is unchanged.
-  tick();assert.equal(await runtime.sync(),true);
+  tick();
+  const previousStore=store(),pre={enter:deferred(),leave:deferred()};preSync=pre;
+  const priorReads=readCalls,priorProvider=p.calls.length,resync=runtime.sync(),coalesced=runtime.sync();
+  await pre.enter.promise;
+  await previousStore.load("week");await store().load("pending");await store().loadStatus();
+  assert.equal(readCalls,priorReads);assert.equal(p.calls.length,priorProvider);assert.equal(runtime.ready(),false);
+  pre.leave.resolve();assert.equal(await resync,true);assert.equal(await coalesced,true);
+  assert.equal(previousStore.getState().views.pending.snapshot,undefined);
   const conflict=await client.academic.activities({view:"pending",limit:1,offset:1,revision:prefix.data.page.revision});
   assert.equal(conflict.status,409);
   await store().load("pending");
@@ -724,14 +735,32 @@ test("P3 actual mobile client and store: invite, OAuth, explicit sync, cancellat
   assert.equal(store().getState().views.pending.snapshot.data.items.find(i=>i.key==="42:101").title,"Mobile-B");
   assert.equal(store().getState().views.today.snapshot.data.items[0].title,"Mobile-B-extra");
   assert.equal(oldStore.getState().views.week.snapshot,undefined);
+  // A real successful response held across the access deadline cannot publish,
+  // including into a blank view, even without a tick.
+  const delayedExpiry={enter:deferred(),leave:deferred()};gate=delayedExpiry;
+  const expiryStore=store(),expiryLoad=expiryStore.load("week");
+  await delayedExpiry.enter.promise;
+  f.clock.at=Date.parse(storage.get().accessExpiresAt);tick();
+  delayedExpiry.leave.resolve();await expiryLoad;
+  assert.equal(expiryStore.getState().views.week.snapshot,undefined);
   // Clock expiry hides cached content; preemptive rotation is serialized.
-  f.clock.at+=15*60000;tick();runtime.tick();
+  runtime.tick();
   assert.equal(store().getState().views.pending.snapshot,undefined);
   const oldToken=storage.get().accessToken;
   const before=refreshCalls;await Promise.all([client.renew(),client.renew()]);
   assert.equal(refreshCalls,before+1);assert.notEqual(storage.get().accessToken,oldToken);
   assert.equal((await f.req("/v1/activities",{token:oldToken})).status,401);
   assert.equal(await runtime.sync("pending"),true);
+  // A successful real sync with lost metadata response must remain hidden.
+  loseStatus=true;tick();
+  assert.equal(await runtime.sync("pending"),false);assert.equal(runtime.ready(),false);
+  assert.equal(state().account,undefined);assert.equal(store().getState().views.pending.snapshot,undefined);
+  loseStatus=false;assert.equal(await runtime.check(),true);assert.equal(runtime.ready(),true);
+  // A committed sync with a lost response is ambiguous, even with success metadata.
+  loseSync=true;tick();
+  assert.equal(await runtime.sync("pending"),false);assert.equal(runtime.ready(),false);
+  assert.equal(state().account,undefined);
+  loseSync=false;assert.equal(await runtime.check(),true);assert.equal(runtime.ready(),true);
   p.flags.partial=true;tick();
   assert.equal(await runtime.sync("pending"),false);
   assert.equal(runtime.ready(),false);assert.equal(store().getState().views.pending.snapshot,undefined);

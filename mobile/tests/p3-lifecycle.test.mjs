@@ -78,3 +78,27 @@ test('R1-B: ambiguous sync response requires explicit read-only recovery even if
   const sync=r.sync();f.release();assert.equal(await sync,false);assert.equal(r.ready(),false);
   f.recover();assert.equal(await r.check(),true);assert.equal(r.ready(),true);assert.equal(f.calls(),1);
 });
+
+test('R1-A: status delivered at expiry without a tick is discarded',async()=>{
+  const f=fixture(),gate=deferred();f.setStatus(async()=>{await gate.promise;return status();});
+  const published=[];f.store.subscribe(()=>{if(f.store.getState().status.data)published.push(true);});
+  const p=f.store.loadStatus();f.clock.at=f.clock.expires;gate.resolve();await p;
+  assert.deepEqual(published,[]);assert.equal(f.store.getState().status.busy,false);
+});
+test('R1-A: complete snapshot stale and retention boundaries, no partial fallback',async()=>{
+  const f=fixture();f.setActivity(async q=>page(q,59000));await f.store.load('pending');
+  f.clock.at+=999;f.store.tick();assert.equal(f.store.getState().views.pending.stale,false);
+  f.clock.at++;f.store.tick();assert.equal(f.store.getState().views.pending.stale,true);
+  f.setActivity(async()=>{throw new DemoError('OFFLINE');});await f.store.load('pending');
+  assert.equal(f.store.getState().views.pending.stale,true);
+  f.clock.at=base+300000;f.store.tick();assert.equal(f.store.getState().views.pending.snapshot,undefined);
+  const g=fixture();await g.store.load('pending',false,1);g.clock.at+=60000;g.store.tick();
+  assert.equal(g.store.getState().views.pending.snapshot,undefined);
+});
+test('R1-B: busy notification cannot admit old academic reads',async()=>{
+  const f=runtimeFixture(),r=f.runtime;await r.login('a','synthetic');const old=r.getState().store;
+  const prior=f.reads();let attempted;
+  const off=r.subscribe(()=>{if(r.getState().busy&&!attempted)attempted=old.load('week');});
+  const p=r.sync();f.release();await p;await attempted;off();
+  assert.equal(f.reads(),prior);
+});
