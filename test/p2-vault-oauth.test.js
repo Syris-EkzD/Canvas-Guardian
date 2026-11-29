@@ -128,14 +128,16 @@ async function fixture(t,options={}){
     return url.searchParams.get("state");
   }
   const cb=(state,params)=>req("/v1/canvas/oauth/callback?"+new URLSearchParams({state,...params}));
-  async function connect(token,profile,label,ttl){
-    const result=await cb(await start(token),{code:p.issue(profile,label,ttl)});
+  async function connect(token,profile,label,ttl,institution="fixture"){
+    const result=await cb(await start(token,institution),{code:p.issue(profile,label,ttl)});
     assert.equal(result.status,200,JSON.stringify(result.body));assert.equal(result.body.connectionStatus,"connected");
   }
   const generation=id=>{const d=openExisting(accountPath(root,id),true);try{return d.prepare("SELECT generation FROM guardian_sync").get().generation;}finally{d.close();}};
   const state=id=>local(d=>d.prepare("SELECT * FROM p2_bindings WHERE account_id=?").get(id));
   return {root,clock,get registry(){return registry;},owner,a,b,sa,sb,ownerSession:oldOwnerSession,p,req,post,start,cb,connect,local,generation,state,
-    async reopen(){await app.stop();registry.close();registry=openRegistry(root,{now,monotonic,p2});app=await startP1Api({registry,now,monotonic});}};
+    async reopen(work=async()=>{},overrides={}){await app.stop();registry.close();try{await work();}finally{
+      Object.assign(p2,overrides);registry=openRegistry(root,{now,monotonic,p2});app=await startP1Api({registry,now,monotonic});}},
+    key};
 
 }
 test("vault AEAD metadata, nonce, corruption, key version, CAS and re-encryption",()=>{
@@ -435,4 +437,121 @@ test("explicit registry migration preserves an existing P1 binding, academic gen
   assert.deepEqual(await r.canvas.sync(principal),{generation:2,syncStatus:"success"});
   assert.deepEqual(inspect(),{generation:2,draft:"synthetic prior draft",binding:"71"});
   assert.equal(r.resolveAcademic(principal).optionalVerifiedCanvasBinding.bindingId,bound.binding_id);
+});
+
+test("R1-A: interrupted second publication cannot reuse an earlier success marker",async t=>{
+  const f=await fixture(t),a=f.sa.accessToken,b=f.sb.accessToken;
+  await f.connect(a,"71","A");await f.connect(b,"72","B",3600,"other");
+  for(const token of [a,b])assert.equal((await f.post("/v1/canvas/sync",token)).status,200);
+  assert.equal(f.generation(f.a.accountId),1);
+  // Worker exits at the precise central success write, after real account DB
+  // publication. No catch/finally in sync runs. Parent registry is closed.
+  const {Worker}=require("node:worker_threads");
+  const source=String.raw`
+    const {workerData:w}=require("node:worker_threads");
+    const Database=require(w.database);
+    global.fetch=()=>{throw Error("external fetch prohibited");};
+    require("node:net").Socket.prototype.connect=()=>{throw Error("external TCP prohibited");};
+    const {openRegistry}=require(w.registry);
+    const json=x=>new Response(JSON.stringify(x));
+    const r=openRegistry(w.root,{now:()=>w.at,p2:{institutions:w.institutions,
+      vault:{keys:new Map([[1,Buffer.from(w.key)]]),activeVersion:1},
+      transport:async(origin,url,opts)=>{
+        if(origin!==w.origin||opts.method!=="GET")throw Error("unexpected upstream");
+        const p=new URL(url).pathname;
+        if(p==="/api/v1/users/self/profile")return json({id:"71"});
+        if(p==="/api/v1/courses")return json([{id:42,course_code:"Course A"}]);
+        if(p==="/api/v1/courses/42/assignments")return json([{id:101,name:"A-second",published:true}]);
+        throw Error("unexpected endpoint");
+      }}});
+    const prepare=Database.prototype.prepare;
+    Database.prototype.prepare=function(sql){
+      const stmt=prepare.call(this,sql);
+      if(sql.includes("UPDATE p2_bindings SET synced_revision=?,sync_status='success'"))
+        stmt.run=()=>process.exit(77);
+      return stmt;
+    };
+    r.canvas.sync(r.authenticate("Bearer "+w.token)).then(()=>process.exit(2),()=>process.exit(3));
+  `;
+  await f.reopen(async()=>{
+    const worker=new Worker(source,{eval:true,workerData:{database:require.resolve("better-sqlite3"),
+      registry:require.resolve("../src/p1-registry"),root:f.root,at:f.clock.at,institutions,
+      key:f.key,origin,token:a}});
+    const exit=await new Promise((resolve,reject)=>{worker.once("error",reject);worker.once("exit",resolve);});
+    assert.equal(exit,77,"must reach interrupted central write");
+  });
+  assert.equal(f.generation(f.a.accountId),2,"account commit survived interruption");
+  assert.equal((await f.req("/v1/courses/42/assignments",{token:b})).body.items[0].title,"B");
+  const status=await f.req("/v1/account",{token:a});
+  const read=await f.req("/v1/courses/42/assignments",{token:a});
+  assert.deepEqual({sync:status.body.academicSyncStatus,read:read.status},{sync:"required",read:503});
+  assert.equal((await f.post("/v1/canvas/sync",a)).status,200);
+  assert.equal(f.generation(f.a.accountId),3);
+  assert.equal((await f.req("/v1/courses/42/assignments",{token:a})).body.items[0].title,"A");
+});
+test("R1-A: accepted sync preflight failures deny old success and preserve history",async t=>{
+  const f=await fixture(t),a=f.sa.accessToken,b=f.sb.accessToken;
+  await f.connect(a,"71","A");await f.connect(b,"72","B",3600,"other");
+  for(const token of [a,b])assert.equal((await f.post("/v1/canvas/sync",token)).status,200);
+  const route="/v1/courses/42/assignments",file=accountPath(f.root,f.a.accountId),saved=file+".saved";
+  const assertFailed=async()=>{
+    assert.equal((await f.req("/v1/account",{token:a})).body.academicSyncStatus,"failed");
+    assert.equal((await f.req(route,{token:a})).status,503);
+    assert.equal((await f.req(route,{token:b})).body.items[0].title,"B");
+  };
+  const observed=[];
+  for(const corrupt of [false,true]){
+    fs.renameSync(file,saved);
+    if(corrupt)fs.writeFileSync(file,"corrupt",{mode:0o600});
+    const count=f.p.calls.length;
+    assert.equal((await f.post("/v1/canvas/sync",a)).status,503);
+    assert.equal(f.p.calls.length,count);
+    if(corrupt)fs.unlinkSync(file);else assert.equal(fs.existsSync(file),false);
+    fs.renameSync(saved,file);
+    observed.push({status:(await f.req("/v1/account",{token:a})).body.academicSyncStatus,read:(await f.req(route,{token:a})).status});
+    assert.equal((await f.post("/v1/canvas/sync",a)).status,200);
+  }
+  const id=f.state(f.a.accountId).credential_id;
+  const envelope=f.local(d=>d.prepare("SELECT envelope FROM p2_credentials WHERE id=?").get(id).envelope);
+  f.local(d=>d.prepare("UPDATE p2_credentials SET envelope='corrupt' WHERE id=?").run(id));
+  const count=f.p.calls.length;
+  assert.equal((await f.post("/v1/canvas/sync",a)).status,503);assert.equal(f.p.calls.length,count);
+  f.local(d=>d.prepare("UPDATE p2_credentials SET envelope=? WHERE id=?").run(envelope,id));
+  observed.push({status:(await f.req("/v1/account",{token:a})).body.academicSyncStatus,read:(await f.req(route,{token:a})).status});
+  assert.deepEqual(observed,Array(3).fill({status:"failed",read:503}));
+  await assertFailed();assert.equal(f.generation(f.a.accountId),3);
+  assert.equal((await f.post("/v1/canvas/sync",a)).status,200);assert.equal(f.generation(f.a.accountId),4);
+});
+test("R1-B: status and read/refresh eligibility agree on key drift and missing metadata",async t=>{
+  const f=await fixture(t),a=f.sa.accessToken,b=f.sb.accessToken;
+  await f.connect(a,"71","A");await f.connect(b,"72","B",3600,"other");
+  for(const token of [a,b])assert.equal((await f.post("/v1/canvas/sync",token)).status,200);
+  const route="/v1/courses/42/assignments",observed=[];
+  async function denied(){
+    const count=f.p.calls.length,status=await f.req("/v1/account",{token:a});
+    observed.push([status.body.connectionStatus,status.body.academicSyncStatus]);
+    assert.equal((await f.req(route,{token:a})).status,503);
+    assert.equal((await f.post("/v1/canvas/refresh",a)).status,503);
+    assert.equal((await f.post("/v1/canvas/sync",a)).status,503);
+    assert.equal(f.p.calls.length,count);
+    assert.equal((await f.req(route,{token:b})).body.items[0].title,"B");
+  }
+  f.registry.canvas.installDeveloperKey("fixture","synthetic-dev-secret",1);
+  await denied();
+  await f.connect(a,"71","A-reconnected");assert.equal((await f.post("/v1/canvas/sync",a)).status,200);
+  f.local(d=>d.prepare("DELETE FROM p2_credentials WHERE id='fixture-key'").run());
+  await denied();
+  f.registry.canvas.installDeveloperKey("fixture","synthetic-dev-secret");
+  await f.connect(a,"71","A-recovered");assert.equal((await f.post("/v1/canvas/sync",a)).status,200);
+  const id=f.state(f.a.accountId).credential_id;
+  f.local(d=>d.prepare("UPDATE p2_credentials SET owner_scope='wrong-scope' WHERE id=?").run(id));
+  await denied();
+  // Restore metadata for the original candidate reproduction, then reconnect.
+  f.local(d=>d.prepare("UPDATE p2_credentials SET owner_scope=? WHERE id=?").run(f.a.userId+":"+f.a.accountId,id));
+  await f.connect(a,"71","A-restored");assert.equal((await f.post("/v1/canvas/sync",a)).status,200);
+  await f.reopen(async()=>{},{institutions:[institutions[1]]});await denied();
+  await f.reopen(async()=>{},{institutions});
+  assert.deepEqual(observed,Array(4).fill(["reauthorization","unavailable"]));
+  await f.connect(a,"71","A-final");assert.equal((await f.post("/v1/canvas/sync",a)).status,200);
+  assert.equal((await f.req(route,{token:a})).body.items[0].title,"A-final");
 });
