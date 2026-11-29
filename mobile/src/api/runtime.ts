@@ -61,13 +61,13 @@ export function createMobileRuntime(client?:AuthClient,now=Date.now,initialMode:
       const c=requireClient(),ticket=flow;
       set({mode:'authenticated'});await c.login(username,password,expectedAccount);
       if(ticket!==flow)return;expectedAccount=undefined;
-      reconcile();set({institutions:await c.institutions()});
+      reconcile();const institutions=await c.institutions();if(ticket===flow)set({institutions});
     });
   }
   async function check(){
     return run(async()=>{
       const ticket=flow,c=requireClient();await c.checkAccount();
-      if(ticket!==flow)return;reconcile();set({institutions:await c.institutions()});
+      if(ticket!==flow)return;reconcile();const institutions=await c.institutions();if(ticket===flow)set({institutions});
     });
   }
   async function begin(i:Institution,launch:(url:string)=>Promise<void>){
@@ -86,11 +86,11 @@ export function createMobileRuntime(client?:AuthClient,now=Date.now,initialMode:
       }finally{if(ticket===flow&&c.hasSession())await c.checkAccount();}
     });
   }
-  async function sync(view?:View){
+  async function sync(view?:View|View[]){
     if(!refresh){
       const ticket=flow;
       const promise=run(async()=>{
-        const c=requireClient();resetStore();set({account:undefined});
+        const c=requireClient();state.store.clear();set({routeEpoch:state.routeEpoch+1});
         try{await c.action('sync');}finally{if(ticket===flow&&c.hasSession())await c.checkAccount();}
         if(ticket!==flow)return;
         if(!eligible(state.account))throw new DemoError('SNAPSHOT_UNAVAILABLE');
@@ -100,7 +100,11 @@ export function createMobileRuntime(client?:AuthClient,now=Date.now,initialMode:
       void promise.finally(()=>{if(refresh===promise)refresh=undefined;});
     }
     const ticket=flow,ok=await refresh;
-    if(ok&&ticket===flow&&eligible(state.account)&&view)await state.store.load(view);
+    if(ok&&ticket===flow&&eligible(state.account)&&view){
+      const store=state.store;
+      await Promise.all((Array.isArray(view)?view:[view]).map(v=>store.load(v)));
+      if(Array.isArray(view)&&ticket===flow)await store.loadStatus();
+    }
     return ok;
   }
   async function signOut(){

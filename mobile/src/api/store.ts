@@ -151,7 +151,7 @@ export function createStore(initialClient?: FixtureClient, policy?:AuthStorePoli
       const elapsed=(s:Snapshot)=>now()-s.retrievedAt;
       const expired=(s:Snapshot)=>elapsed(s)>=RETENTION||elapsed(s)<0;
       if((snap&&expired(snap))||(complete&&expired(complete))){next[view]={...old,snapshot:snap&&!expired(snap)?snap:undefined,complete:complete&&!expired(complete)?complete:undefined,stale:!!snap&&!expired(snap)};changed=true;}
-      else if(snap&&!old.stale&&snap.data.freshness.ageSeconds*1000+elapsed(snap)>=60000){next[view]={...old,stale:true};changed=true;}
+      else if(snap&&!old.stale&&Date.parse(snap.data.evaluatedAt)-Date.parse(snap.data.freshness.fetchedAt)+elapsed(snap)>=60000){next[view]={...old,stale:true};changed=true;}
     }
     if(changed)set({...state,views:next});
   }
