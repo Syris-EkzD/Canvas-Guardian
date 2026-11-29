@@ -36,6 +36,9 @@ jobs:
       - name: Run P1 synthetic account regressions
         run: node --test test/p1-foundation.test.js
 
+      - name: Run P2 synthetic lifecycle regressions
+        run: node --test test/p2-vault-oauth.test.js
+
       - name: Run tests
         run: npm test
 
