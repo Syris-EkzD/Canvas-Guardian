@@ -4,17 +4,19 @@ const { readOverrides, readStatus } = require("./core-read-state");
 
 const unavailable = () => { throw new CoreError("SERVICE_UNAVAILABLE"); };
 function createAcademicState({ binding, registryFile, expectedPath,
-  maxCourses = 10_000, maxAssignments = 100_000 }) {
+  maxCourses = 10_000, maxAssignments = 100_000,
+  checkBinding = () => registryBinding(registryFile, binding),
+  openVerifiedState = write => openState(binding, expectedPath, !write) }) {
   const account = binding.accountId;
   let unverified = false;
   function transaction(work, write = false) {
     if (unverified) throw new CoreError("ACCOUNT_UNVERIFIED");
     let db;
     try {
-      registryBinding(registryFile, binding);
-      db = openState(binding, expectedPath, !write);
+      checkBinding();
+      db = openVerifiedState(write);
       const run = db.transaction(() => {
-        registryBinding(registryFile, binding);
+        checkBinding();
         return work(db, verifySchema(db, binding));
       });
       return write ? run.immediate() : run();
