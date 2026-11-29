@@ -181,11 +181,13 @@ test("transport denies unsafe DNS and endpoints, pins lookup, keeps TLS hostname
   const fetcher=createCanvasTransport(origin,{resolve,request});
   assert.deepEqual(await (await fetcher(origin+"/api/v1/courses",{method:"GET"})).json(),[]);
   assert.equal(resolutions,1);assert.equal(requests,1);
-  for(const [url,method] of [[otherOrigin+"/api/v1/courses","GET"],[origin+"/api/v1/courses","POST"],[origin+"/api/v1/users/99/profile","GET"],[origin+"/api/v1/courses?access_token=x","GET"],[origin+"/login/oauth2/token?x=y","POST"]])
+  for(const [url,method] of [[otherOrigin+"/api/v1/courses","GET"],[origin+"/api/v1/courses","POST"],[origin+"/api/v1/users/99/profile","GET"],[origin+"/api/v1/courses?access_token=x","GET"],[origin+"/api/v1/courses?as_user_id=99","GET"],[origin+"/login/oauth2/token?x=y","POST"]])
     await assert.rejects(fetcher(url,{method}),{code:"UPSTREAM_INVALID"});
   assert.equal(requests,1);
+  assert.deepEqual(await (await fetcher(origin+"/api/v1/courses?page_token=opaque",{method:"GET"})).json(),[]);
+  assert.equal(requests,2);
   const mixed=createCanvasTransport(origin,{resolve:async()=>[{address:"8.8.8.8",family:4},{address:"127.0.0.1",family:4}],request});
-  await assert.rejects(mixed(origin+"/api/v1/courses"),{code:"UPSTREAM_INVALID"});assert.equal(requests,1);
+  await assert.rejects(mixed(origin+"/api/v1/courses"),{code:"UPSTREAM_INVALID"});assert.equal(requests,2);
   status=302;await assert.rejects(fetcher(origin+"/api/v1/courses"),{code:"UPSTREAM_INVALID"});
   status=200;remote="127.0.0.1";await assert.rejects(fetcher(origin+"/api/v1/courses"),{code:"UPSTREAM_INVALID"});
 });
@@ -243,7 +245,10 @@ test("two invited accounts: HTTP OAuth, durable callback, verified isolation, fu
   assert.equal((await post("/v1/canvas/sync",a)).status,200);assert.equal(f.generation(f.a.accountId),2);
   const file=accountPath(f.root,f.a.accountId),saved=file+".saved";fs.renameSync(file,saved);
   assert.equal((await req(route,{token:a})).status,503);assert.equal((await post("/v1/canvas/sync",a)).status,503);
-  assert.equal(fs.existsSync(file),false);fs.renameSync(saved,file);
+  assert.equal(fs.existsSync(file),false);
+  fs.writeFileSync(file,"corrupt",{mode:0o600});const callsBeforeCorruption=p.calls.length;
+  assert.equal((await post("/v1/canvas/sync",a)).status,503);assert.equal(p.calls.length,callsBeforeCorruption);
+  fs.unlinkSync(file);fs.renameSync(saved,file);
   const rows=f.local(d=>JSON.stringify({credentials:d.prepare("SELECT * FROM p2_credentials").all(),attempts:d.prepare("SELECT * FROM p2_attempts").all()}));
   for(const s of [state,"synthetic-dev-secret","synthetic-other-secret",...p.tokens.keys(),...[...p.tokens.values()].map(x=>x.refresh)])assert.equal(rows.includes(s),false);
   assert.ok(p.calls.every(x=>x.method==="GET"||x.path==="/login/oauth2/token"));
@@ -314,4 +319,72 @@ test("refresh serialization, omitted refresh token, uncertainty, disconnect befo
   assert.equal((await req("/v1/courses/42/assignments",{token:b})).body.items[0].title,"B");
   await f.connect(a,"71","A");assert.equal((await post("/v1/canvas/sync",a)).status,200);
   p.flags.revokeFail=false;assert.equal((await post("/v1/canvas/disconnect",a)).body.upstreamRevocation,"accepted");
+});
+
+test("durable callback survives access expiry but denies superseded key, concurrent state, reset, family expiry and suspension",async t=>{
+  const f=await fixture(t),{p,post,req,registry:r}=f;let a=f.sa.accessToken,b=f.sb.accessToken;
+  // Start with a still-valid access lease, let only that lease expire.
+  f.clock.at+=14*MIN;
+  const state=await f.start(a);
+  f.clock.at+=2*MIN;
+  assert.equal((await req("/v1/account",{token:a})).status,401);
+  assert.equal((await f.cb(state,{code:p.issue("71","A")})).status,200);
+  a=r.refresh(f.sa.refreshToken).accessToken;b=r.refresh(f.sb.refreshToken).accessToken;
+  // Explicit system key CAS supersedes the saved revision before any exchange.
+  const staleKey=await f.start(b);
+  r.canvas.installDeveloperKey("fixture","synthetic-dev-secret",1);
+  const count=p.calls.length;
+  assert.equal((await f.cb(staleKey,{code:p.issue("72","B")})).status,503);assert.equal(p.calls.length,count);
+  await f.connect(a,"71","A");
+  const concurrentState=await f.start(b),gate={enter:deferred(),leave:deferred()};p.flags.exchange=gate;
+  const response=f.cb(concurrentState,{code:p.issue("72","B")});
+  await gate.enter.promise;
+  assert.equal((await f.cb(concurrentState,{code:p.issue("72","B")})).status,400);
+  await r.recover("student-b",f.b.recoveryCode,"synthetic-P2-new-password");
+  gate.leave.resolve();assert.equal((await response).status,401);delete p.flags.exchange;
+  assert.equal(f.state(f.b.accountId),undefined);
+  const newB=await r.login("student-b","synthetic-P2-new-password");b=newB.accessToken;
+  const expires=await f.start(b);
+  f.local(d=>d.prepare("UPDATE sessions SET absolute_expires=?,idle_expires=? WHERE session_id=?")
+    .run(f.clock.at+1000,f.clock.at+1000,newB.sessionId));
+  f.clock.at+=1001;
+  assert.equal((await f.cb(expires,{code:p.issue("72","B")})).status,401);
+  const lastB=await r.login("student-b","synthetic-P2-new-password");
+  const suspended=await f.start(lastB.accessToken),gate2={enter:deferred(),leave:deferred()};p.flags.exchange=gate2;
+  const result=f.cb(suspended,{code:p.issue("72","B")});await gate2.enter.promise;
+  r.suspend(f.owner.userId,f.b.accountId);gate2.leave.resolve();
+  assert.equal((await result).status,401);delete p.flags.exchange;
+  assert.equal(f.state(f.b.accountId),undefined);
+  assert.equal((await post("/v1/canvas/sync",a)).status,200);
+});
+test("rotated access lease cannot publish refresh; staged resume requires current lease and matching schema",async t=>{
+  let interrupt=false,storageHook=()=>{};
+  const f=await fixture(t,{afterStage:()=>{if(interrupt)throw Error("stage interrupted");},afterStorage:()=>storageHook()});
+  const {p,post,req,registry:r}=f;let a=f.sa.accessToken;
+  await f.connect(a,"71","A");await f.connect(f.sb.accessToken,"72","B");
+  assert.equal((await post("/v1/canvas/sync",a)).status,200);
+  const old=f.state(f.a.accountId);
+  const gate={enter:deferred(),leave:deferred()};p.flags.refresh=gate;
+  const pending=post("/v1/canvas/refresh",a);await gate.enter.promise;
+  const rotated=r.refresh(f.sa.refreshToken);a=rotated.accessToken;gate.leave.resolve();
+  assert.equal((await pending).status,401);delete p.flags.refresh;
+  assert.equal(f.state(f.a.accountId).credential_revision,old.credential_revision);
+  assert.equal(f.state(f.a.accountId).status,"uncertain");
+  interrupt=true;
+  const state=await f.start(a);
+  assert.equal((await f.cb(state,{code:p.issue("71","A")})).status,500);
+  interrupt=false;
+  let fresh;
+  storageHook=()=>{fresh=r.refresh(rotated.refreshToken);storageHook=()=>{};};
+  assert.equal((await post("/v1/canvas/oauth/resume",a)).status,401);
+  assert.equal(f.state(f.a.accountId).credential_revision,old.credential_revision);
+  assert.equal((await post("/v1/canvas/oauth/resume",fresh.accessToken)).status,200);
+  assert.equal((await req("/v1/courses",{token:fresh.accessToken})).status,503);
+  assert.equal((await post("/v1/canvas/sync",fresh.accessToken)).status,200);
+  // Denied profile on an expired/failed credential never exposes stale data.
+  p.flags.unauthorized=true;
+  assert.equal((await post("/v1/canvas/sync",fresh.accessToken)).status,502);
+  p.flags.unauthorized=false;
+  assert.equal(f.state(f.a.accountId).status,"reauthorization");
+  assert.equal((await req("/v1/courses",{token:fresh.accessToken})).status,503);
 });

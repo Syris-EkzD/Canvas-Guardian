@@ -345,4 +345,10 @@ test("P1-H1/H2: retained lease invalidated by rotation, expiry and revoke; Unico
   throwsCode(()=>r.assertPrincipal(retained),"UNAUTHENTICATED");
   f.clock.tick+=MIN;
   assert.ok((await r.login("member","漢".repeat(64))).accessToken);
+  // Synthetic pre-policy scrypt-v1 credential; legacy login remains compatible.
+  const old="legacy-12pwd",salt=Buffer.alloc(16,5);
+  const digest=require("node:crypto").scryptSync(old,salt,32,{N:2**17,r:8,p:1,maxmem:192*1024*1024});
+  f.local(d=>d.prepare("UPDATE users SET password_hash=? WHERE user_id=?")
+    .run("scrypt-v1$"+salt.toString("hex")+"$"+digest.toString("hex"),owner.userId));
+  assert.ok((await r.login("owner",old)).accessToken);
 });

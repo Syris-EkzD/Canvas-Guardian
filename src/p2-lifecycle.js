@@ -2,7 +2,7 @@ const {randomBytes,randomUUID,createHash}=require("node:crypto");
 const {CoreError}=require("./core-errors");
 const {createCoreCanvas,configuredOrigin,canonicalId}=require("./core-canvas");
 const {createAcademicState}=require("./core-academic-state");
-const {bindingFor,openAccount,initializeBoundAccount}=require("./p1-storage");
+const {bindingFor,openAccount,initializeBoundAccount,verifyBoundAccount}=require("./p1-storage");
 const {createVault,createSecretStore}=require("./p2-vault");
 const {createCanvasTransport,destination}=require("./p2-transport");
 const fail=code=>{throw new CoreError(code);};
@@ -101,9 +101,9 @@ function createP2Lifecycle({db,root,now,tx,assertPrincipal,assertFamily,account,
       const op=binding(a.account_id)?.operation_revision??0;
       db.prepare("DELETE FROM p2_attempts WHERE account_id=?").run(a.account_id);
       const expires=now()+TTL;
-      db.prepare("INSERT INTO p2_attempts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,NULL)")
+      db.prepare("INSERT INTO p2_attempts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,NULL)")
         .run(a.account_id,digest(state),a.user_id,principal.deviceId,principal.sessionId,principal.authVersion,
-          c.id,c.origin,c.developerId,key.revision,c.redirectUri,a.binding_revision,op,expires,"pending");
+          c.id,c.origin,c.developerId,key.revision,c.clientId,c.redirectUri,a.binding_revision,op,expires,"pending");
       const url=new URL(c.origin+"/login/oauth2/auth");
       url.search=new URLSearchParams({client_id:c.clientId,response_type:"code",redirect_uri:c.redirectUri,
         state,scope:SCOPES.join(" ")}).toString();
@@ -117,7 +117,7 @@ function createP2Lifecycle({db,root,now,tx,assertPrincipal,assertFamily,account,
       sessionId:latest.session_id,authVersion:latest.auth_version});
     const c=institution(latest.institution_id),b=binding(a.account_id);
     if(a.binding_revision!==latest.expected_revision||(b?.operation_revision??0)!==latest.operation_revision||
-      c.origin!==latest.origin||c.developerId!==latest.developer_id||c.redirectUri!==latest.redirect_uri)
+      c.origin!==latest.origin||c.developerId!==latest.developer_id||c.clientId!==latest.client_id||c.redirectUri!==latest.redirect_uri)
       fail("ACCOUNT_UNVERIFIED");
     keyMeta(c,latest.developer_revision);
     return {a,b,c,x:latest};
@@ -180,7 +180,8 @@ function createP2Lifecycle({db,root,now,tx,assertPrincipal,assertFamily,account,
     return tx(()=>{
       accessFence();
       const current=checkedAttempt(x,"staged");a=current.a;b=current.b;latest=current.x;
-      if(!b||b.profile_id!==latest.staged_profile||latest.staged_expires<=now())fail("ACCOUNT_UNVERIFIED");
+      if(!b||b.profile_id!==latest.staged_profile||b.origin!==c.origin||latest.staged_expires<=now())fail("ACCOUNT_UNVERIFIED");
+      verifyBoundAccount(root,stagedRow(a,b,latest));
       const old=b.credential_id?oauthMeta(a,b.credential_id,b.credential_revision):null;
       if(db.prepare("UPDATE accounts SET connection_status='verified',binding_id=?,canvas_origin=?,canvas_profile_id=?,binding_revision=binding_revision+1 WHERE account_id=? AND binding_revision=?")
         .run(b.binding_id,b.origin,b.profile_id,a.account_id,latest.expected_revision).changes!==1)fail("VIEW_CHANGED");
@@ -263,7 +264,10 @@ function createP2Lifecycle({db,root,now,tx,assertPrincipal,assertFamily,account,
   }
   function same(principal,captured,status,scope) {
     const a=assertPrincipal(principal,scope),b=binding(a.account_id);
-    if(!b||a.binding_revision!==captured.a.binding_revision||b.binding_id!==captured.b.binding_id||
+    if(!b||a.binding_revision!==captured.a.binding_revision||a.connection_status!=="verified"||
+      a.binding_id!==captured.a.binding_id||a.canvas_origin!==captured.a.canvas_origin||a.canvas_profile_id!==captured.a.canvas_profile_id||
+      b.binding_id!==captured.b.binding_id||b.origin!==captured.b.origin||b.profile_id!==captured.b.profile_id||
+      b.developer_id!==captured.b.developer_id||b.developer_revision!==captured.b.developer_revision||b.expires_at!==captured.b.expires_at||
       b.operation_revision!==captured.b.operation_revision||b.credential_id!==captured.b.credential_id||
       b.credential_revision!==captured.b.credential_revision||b.status!==status||
       status==="connected"&&b.expires_at<=now())fail("ACCOUNT_UNVERIFIED");
@@ -321,7 +325,7 @@ function createP2Lifecycle({db,root,now,tx,assertPrincipal,assertFamily,account,
     if(refreshing.has(actor.account_id)||syncing.has(actor.account_id))fail("VIEW_CHANGED");
     const captured=current(principal,"connection:manage:self",true),id=captured.a.account_id;
     // Validate account storage before resolving a credential.
-    const dbAccount=openAccount(root,captured.a);try{require("./core-schema").verifySchema(dbAccount,bindingFor(root,captured.a));}finally{dbAccount.close();}
+    verifyBoundAccount(root,captured.a);
     const value=secretFor(captured);
     refreshing.add(id);
     try{

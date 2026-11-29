@@ -30,7 +30,7 @@ function destination(origin,value,method) {
   const academic=u.pathname==="/api/v1/users/self/profile"&&!u.search||
     u.pathname==="/api/v1/courses"||/^\/api\/v1\/courses\/[1-9]\d{0,63}\/assignments$/.test(u.pathname);
   if(!(token&&["POST","DELETE"].includes(method)||academic&&method==="GET"))invalid();
-  for(const key of u.searchParams.keys())if(/token|secret|password|authorization/i.test(key))invalid();
+  for(const key of u.searchParams.keys())if(/^(access_token|auth_token|client_secret|client_id|password|authorization|as_user_id|as_user|user_id|account_id)$/i.test(key))invalid();
   return u;
 }
 function waitFor(promise,signal) {

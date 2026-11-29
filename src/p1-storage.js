@@ -5,6 +5,7 @@ const Database = require("better-sqlite3");
 const { CoreError } = require("./core-errors");
 const { integrity, verifySchema, initializeAcademicSchema } = require("./core-schema");
 const { createAcademicState } = require("./core-academic-state");
+const { readStatus } = require("./core-read-state");
 const { configuredOrigin, canonicalId } = require("./core-canvas");
 const IDENTITY_SQL = "CREATE TABLE p1_identity (slot INTEGER PRIMARY KEY CHECK(slot=1),account_id TEXT NOT NULL UNIQUE,user_id TEXT NOT NULL UNIQUE)";
 
@@ -127,6 +128,11 @@ function accountAcademic(root,row,checkBinding) {
 }
 // Explicit initialization for a separately verified binding. P2 resumes a
 // previously committed account schema without reinitializing or replacing data.
+function verifyBoundAccount(root,row) {
+  const binding=bindingFor(root,row), db=openAccount(root,row);
+  try{verifySchema(db,binding);readStatus(db);integrity(db);}
+  finally{db.close();}
+}
 function initializeBoundAccount(root,row,now) {
   const binding = bindingFor(root,row);
   const db = openAccount(root,row,false);
@@ -134,7 +140,7 @@ function initializeBoundAccount(root,row,now) {
     db.transaction(() => {
       const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all();
       if(tables.some(t=>t.name==="guardian_schema_migrations")) {
-        verifySchema(db,binding);integrity(db);return;
+        verifySchema(db,binding);readStatus(db);integrity(db);return;
       }
       if (tables.length !== 1 || tables[0].name !== "p1_identity") unavailable();
       initializeAcademicSchema(db,binding,now);
@@ -146,4 +152,4 @@ function initializeBoundAccount(root,row,now) {
   } finally { db.close(); }
 }
 module.exports = { protectedRoot, openExisting, publishNew, accountPath, openAccount,
-  provisionAccount, bindingFor, accountAcademic, initializeBoundAccount };
+  provisionAccount, bindingFor, accountAcademic, initializeBoundAccount, verifyBoundAccount };
