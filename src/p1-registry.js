@@ -3,6 +3,8 @@ const { createHash, randomBytes, randomUUID, scrypt, timingSafeEqual } = require
 const { promisify } = require("node:util");
 const { CoreError } = require("./core-errors");
 const { integrity } = require("./core-schema");
+const { P2_SCHEMA } = require("./p2-schema");
+const { createP2Lifecycle } = require("./p2-lifecycle");
 const { protectedRoot, openExisting, publishNew, provisionAccount, bindingFor,
   accountAcademic } = require("./p1-storage");
 
@@ -17,7 +19,11 @@ const token = () => randomBytes(32).toString("base64url");
 const fail = code => { throw new CoreError(code); };
 const validToken = value => typeof value === "string" && TOKEN.test(value);
 const validName = value => typeof value === "string" && /^[a-z0-9][a-z0-9_.-]{2,63}$/.test(value);
-const validPassword = value => typeof value === "string" && Buffer.byteLength(value) >= 12 && Buffer.byteLength(value) <= 128;
+// Creation/recovery policy is independent of the existing scrypt-v1 hash format.
+const validPassword = value => typeof value === "string" && value.isWellFormed() &&
+  [...value].length >= 15 && Buffer.byteLength(value) <= 256;
+const validLoginPassword = value => validPassword(value) ||
+  (typeof value === "string" && Buffer.byteLength(value) >= 12 && Buffer.byteLength(value) <= 128);
 const validId = value => typeof value === "string" && UUID.test(value);
 const registryFile = root => path.join(protectedRoot(root), "registry.sqlite");
 
@@ -35,14 +41,38 @@ function initializeRegistry(root) {
     db.pragma("user_version = 1");
   });
 }
+function verifyRegistrySchema(db,version) {
+  integrity(db);
+  const expected=version===1?SCHEMA:version===2?[...SCHEMA,...P2_SCHEMA]:null;
+  const schema=db.prepare("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL").all().map(x=>x.sql);
+  if(!expected||schema.length!==expected.length||expected.some(sql=>!schema.includes(sql)))fail("SERVICE_UNAVAILABLE");
+}
+// Explicit local synthetic migration; never called by openRegistry or HTTP.
+function migrateP2Registry(root) {
+  const db=openExisting(registryFile(root));
+  try{
+    return db.transaction(()=>{
+      const version=db.pragma("user_version",{simple:true});
+      verifyRegistrySchema(db,version);
+      if(version===2)return {version:2,migrated:false};
+      for(const sql of P2_SCHEMA)db.exec(sql);
+      // Existing P1 synthetic verified identities reserve history, but cannot
+      // become connected without an OAuth credential and identity validation.
+      db.exec("INSERT INTO p2_bindings(account_id,binding_id,origin,profile_id,status,operation_revision) "+
+        "SELECT account_id,binding_id,canvas_origin,canvas_profile_id,'reauthorization',0 FROM accounts WHERE connection_status='verified'");
+      db.pragma("user_version=2");
+      verifyRegistrySchema(db,2);
+      return {version:2,migrated:true};
+    }).immediate();
+  }finally{db.close();}
+}
 function openRegistry(root, { now = Date.now, monotonic = () => require("node:perf_hooks").performance.now(),
-  afterProvision = () => {} } = {}) {
+  afterProvision = () => {}, p2: p2Options } = {}) {
   const db = openExisting(registryFile(root));
+  const version=db.pragma("user_version",{simple:true});
   try {
-    integrity(db);
-    const schema = db.prepare("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL").all().map(x=>x.sql);
-    if (db.pragma("user_version",{simple:true}) !== 1 || schema.length !== SCHEMA.length ||
-        SCHEMA.some(sql => !schema.includes(sql))) fail("SERVICE_UNAVAILABLE");
+    verifyRegistrySchema(db,version);
+    if((version===2)!==!!p2Options)fail("SERVICE_UNAVAILABLE");
     if(db.pragma("journal_mode = WAL",{simple:true})!=="wal") fail("SERVICE_UNAVAILABLE");
   } catch (e) { db.close(); throw e; }
   const tx = work => db.transaction(work).immediate();
@@ -168,7 +198,7 @@ function openRegistry(root, { now = Date.now, monotonic = () => require("node:pe
   }
   async function login(username,password) {
     limit(validName(username)?username:"invalid");
-    if (!validName(username) || !validPassword(password)) fail("UNAUTHENTICATED");
+    if (!validName(username) || !validLoginPassword(password)) fail("UNAUTHENTICATED");
     const before=byName(username);
     if (!await matches(password,before?.password_hash)) fail("UNAUTHENTICATED");
     return tx(() => {
@@ -204,6 +234,8 @@ function openRegistry(root, { now = Date.now, monotonic = () => require("node:pe
     if (!result) fail("UNAUTHENTICATED");
     return result;
   }
+  // Opaque in-process lease: never serialize the digest or retain a raw bearer.
+  const leases = new WeakMap();
   function authenticate(header,requiredScope="academic:read") {
     if (typeof header!=="string" || !header.startsWith("Bearer ") || !validToken(header.slice(7))) fail("UNAUTHENTICATED");
     const s=db.prepare("SELECT * FROM sessions WHERE access_digest=?").get(digest(header.slice(7)));
@@ -213,21 +245,38 @@ function openRegistry(root, { now = Date.now, monotonic = () => require("node:pe
     const scopes=["connection:manage:self","session:manage:self"];
     if (u.academic_read===1) scopes.push("academic:read");
     if (!scopes.includes(requiredScope)) fail("FORBIDDEN");
-    return {userId:u.user_id,accountId:a.account_id,deviceId:s.device_id,sessionId:s.session_id,
-      role:u.role,scopes,authVersion:u.auth_version};
+    const principal = Object.freeze({userId:u.user_id,accountId:a.account_id,deviceId:s.device_id,sessionId:s.session_id,
+      role:u.role,scopes:Object.freeze(scopes),authVersion:u.auth_version});
+    leases.set(principal,s.access_digest);
+    return principal;
   }
   function assertPrincipal(principal,scope) {
     const s=session(principal.sessionId), current=activeSession(s);
     if (!current || s.device_id!==principal.deviceId || s.user_id!==principal.userId ||
         current.a.account_id!==principal.accountId || current.u.auth_version!==principal.authVersion ||
-        now()>=s.access_expires) fail("UNAUTHENTICATED");
+        now()>=s.access_expires || leases.get(principal)!==s.access_digest) fail("UNAUTHENTICATED");
     if (scope==="academic:read" && current.u.academic_read!==1) fail("FORBIDDEN");
     return current.a;
+  }
+  // Callback authority is reconstructed ONLY from a durable server-owned
+  // attempt, not a caller-supplied principal. Access rotation is irrelevant;
+  // family expiry/revocation and authVersion still apply.
+  function assertFamily(authority) {
+    const s=session(authority.sessionId),current=activeSession(s);
+    if(!current||s.device_id!==authority.deviceId||s.user_id!==authority.userId||
+      current.a.account_id!==authority.accountId||current.u.auth_version!==authority.authVersion)
+      fail("UNAUTHENTICATED");
+    return current.a;
+  }
+  let canvas;
+  if(version===2){
+    try{canvas=createP2Lifecycle({db,root,now,tx,assertPrincipal,assertFamily,account,options:p2Options});}
+    catch(error){db.close();throw error;}
   }
   function connection(principal) {
     const a=assertPrincipal(principal);
     return {userId:principal.userId,accountId:a.account_id,role:principal.role,timezone:a.timezone,
-      lifecycleStatus:a.lifecycle,connectionStatus:a.connection_status,storageStatus:a.storage_status,storageHealth:"unverified"};
+      lifecycleStatus:a.lifecycle,connectionStatus:canvas?canvas.connectionStatus(a):a.connection_status,...(canvas?{academicSyncStatus:canvas.syncStatus(a)}:{}),storageStatus:a.storage_status,storageHealth:"unverified"};
   }
   function revokeDevice(principal,deviceId) {
     if(!validId(deviceId)) fail("INVALID_REQUEST");
@@ -264,10 +313,10 @@ function openRegistry(root, { now = Date.now, monotonic = () => require("node:pe
     });
   }
   function resolveAcademic(principal) {
-    const row=assertPrincipal(principal,"academic:read");
+    const row=canvas?canvas.checkRead(principal):assertPrincipal(principal,"academic:read");
     const binding=bindingFor(root,row);
     const checkBinding=() => {
-      const latest=assertPrincipal(principal,"academic:read");
+      const latest=canvas?canvas.checkRead(principal):assertPrincipal(principal,"academic:read");
       if (JSON.stringify(bindingFor(root,latest))!==JSON.stringify(binding) ||
         latest.binding_id!==row.binding_id || latest.binding_revision!==row.binding_revision) fail("ACCOUNT_UNVERIFIED");
     };
@@ -278,6 +327,6 @@ function openRegistry(root, { now = Date.now, monotonic = () => require("node:pe
         status:row.connection_status,revision:row.binding_revision}};
   }
   return {bootstrapOwner,issueInvite,revokeInvite,redeem,resumeProvisioning,login,refresh,authenticate,
-    connection,revokeDevice,suspend,recover,resolveAcademic,close:()=>db.close()};
+    connection,revokeDevice,suspend,recover,resolveAcademic,assertPrincipal,...(canvas?{canvas}:{}),close:()=>db.close()};
 }
-module.exports={initializeRegistry,openRegistry};
+module.exports={initializeRegistry,migrateP2Registry,openRegistry};

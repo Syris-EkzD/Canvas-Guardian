@@ -63,7 +63,7 @@ claim. Missing/mismatched/corrupt files fail closed. No operator role bypass.
 ## Authentication contract
 
 Provisional synthetic parameters: username lower-case ASCII
-[a-z0-9][a-z0-9_.-]{2,63}; password 12–128 UTF-8 bytes. Async scrypt-v1,
+[a-z0-9][a-z0-9_.-]{2,63}; creation/recovery password minimum 15 Unicode code points, maximum 256 UTF-8 bytes, well-formed Unicode; no truncation. Login also accepts the prior 12–128-byte input policy for existing scrypt-v1 hashes. Async scrypt-v1,
 N=2^17,r=8,p=1, 16 random salt bytes, 32 derived bytes, maxmem 192 MiB,
 one concurrent KDF per registry process; no queued KDF, return 429 if busy.
 Versioned salt/hash only; generic credential errors. Per-name five attempts
@@ -140,3 +140,7 @@ must identify actual tested tree and job result. Moderate advisories #19,
 owner MFA, institutional permissions, real provider authorization,
 operational/backup gates #17/#18/#20, physical mobile QA and HTTPS are not
 resolved by synthetic tests. No public exposure or production readiness.
+
+P2 H1 hardening: authenticated principal objects are immutable and carry an in-process WeakMap lease tied to the originating access digest. Rotation, expiry, revocation and authVersion changes invalidate retained principals. Cloned/forged objects do not carry a lease. No raw bearer is retained or persisted. Durable OAuth callback authority is separate.
+
+Registry v2 and Canvas OAuth are documented separately in [P2](p2-vault-oauth.md). The v1 initializer/open path remains available only for the original synthetic P1 tests; explicit v2 migration is required before enabling P2.
