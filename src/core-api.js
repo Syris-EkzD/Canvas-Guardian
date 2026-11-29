@@ -133,7 +133,7 @@ function createActivityService({ canvas, state, academic, accountId, now = Date.
   };
 }
 
-function createCoreApi({ authenticate, service, monotonic = () => performance.now(),
+function createCoreApi({ authenticate, service, resolveService, allowedRoutes, monotonic = () => performance.now(),
   globalLimit = 120, deviceLimit = 30, maxConnections = 64 }) {
   let windowStart = monotonic(), total = 0;
   const devices = new Map();
@@ -188,11 +188,13 @@ function createCoreApi({ authenticate, service, monotonic = () => performance.no
       }
       if (req.method !== "GET") throw new CoreError("METHOD_NOT_ALLOWED");
       const query = queryFor(target, route);
-      const data = route === "status" ? service.status()
-        : route === "activities" ? await service.activities(query)
-        : await service.courses(route, courseId, query);
+      if (allowedRoutes && !allowedRoutes.includes(route)) throw new CoreError("NOT_FOUND");
+      const scopedService = resolveService ? resolveService(principal) : service;
+      const data = route === "status" ? scopedService.status()
+        : route === "activities" ? await scopedService.activities(query)
+        : await scopedService.courses(route, courseId, query);
       const latest = authenticate(authorization[0]);
-      if (latest.deviceId !== principal.deviceId || latest.accountId !== principal.accountId)
+      if (["deviceId","accountId","userId","sessionId","authVersion"].some(key => latest[key] !== principal[key]))
         throw new CoreError("UNAUTHENTICATED");
       send(res, 200, data);
     } catch (error) {

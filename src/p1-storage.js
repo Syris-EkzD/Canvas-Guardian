@@ -125,6 +125,8 @@ function initializeBoundAccount(root,row,now) {
       const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all();
       if (tables.length !== 1 || tables[0].name !== "p1_identity") unavailable();
       initializeAcademicSchema(db,binding,now);
+      // No monitoring or integration consent exists for a new account.
+      db.exec("CREATE TABLE app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT INTO app_settings VALUES ('monitoring_state','stopped'),('calendar_sync_enabled','false')");
       verifySchema(db,binding);
       integrity(db);
     }).immediate();
