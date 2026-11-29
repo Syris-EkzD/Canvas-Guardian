@@ -71,6 +71,10 @@ function createP2Lifecycle({db,root,now,tx,assertPrincipal,assertFamily,account,
     if(b.status==="connected"&&b.expires_at<=now())return "auth_expired";
     return b.status;
   }
+  function syncStatus(a) {
+    const b=binding(a.account_id);
+    return !b||connectionStatus(a)!=="connected"?"unavailable":b.sync_status;
+  }
   function list(principal) {
     assertPrincipal(principal,"connection:manage:self");
     return {institutions:[...catalog.values()].map(({id,label,origin})=>({id,label,origin}))};
@@ -80,7 +84,7 @@ function createP2Lifecycle({db,root,now,tx,assertPrincipal,assertFamily,account,
     if(x.status==="staged") {
       // Unlink before deleting encrypted stage. Reserved identity survives abort.
       db.prepare("UPDATE p2_attempts SET status='cancelled',staged_id=NULL,staged_profile=NULL,staged_expires=NULL WHERE account_id=?").run(a.account_id);
-      store.remove(oauthMeta(a,x.staged_id,x.expected_revision+1));
+      store.discard(oauthMeta(a,x.staged_id,x.expected_revision+1));
       db.prepare("UPDATE p2_bindings SET status='reauthorization' WHERE account_id=? AND status='staging'").run(a.account_id);
     } else db.prepare("UPDATE p2_attempts SET status='cancelled' WHERE account_id=?").run(a.account_id);
   }
@@ -180,7 +184,7 @@ function createP2Lifecycle({db,root,now,tx,assertPrincipal,assertFamily,account,
       const old=b.credential_id?oauthMeta(a,b.credential_id,b.credential_revision):null;
       if(db.prepare("UPDATE accounts SET connection_status='verified',binding_id=?,canvas_origin=?,canvas_profile_id=?,binding_revision=binding_revision+1 WHERE account_id=? AND binding_revision=?")
         .run(b.binding_id,b.origin,b.profile_id,a.account_id,latest.expected_revision).changes!==1)fail("VIEW_CHANGED");
-      db.prepare("UPDATE p2_bindings SET developer_id=?,developer_revision=?,credential_id=?,credential_revision=?,expires_at=?,status='connected' WHERE account_id=?")
+      db.prepare("UPDATE p2_bindings SET developer_id=?,developer_revision=?,credential_id=?,credential_revision=?,expires_at=?,status='connected',synced_revision=NULL,sync_status='required' WHERE account_id=?")
         .run(latest.developer_id,latest.developer_revision,latest.staged_id,latest.expected_revision+1,latest.staged_expires,a.account_id);
       db.prepare("UPDATE p2_attempts SET status='completed',staged_id=NULL,staged_profile=NULL,staged_expires=NULL WHERE account_id=?").run(a.account_id);
       if(old)store.remove(old);
@@ -252,7 +256,11 @@ function createP2Lifecycle({db,root,now,tx,assertPrincipal,assertFamily,account,
     if(!record||record.owner_scope!==meta.owner||record.type!==meta.type||record.revision!==meta.revision)fail("SERVICE_UNAVAILABLE");
     return {a,b,c,meta};
   }
-  function checkRead(principal) {return current(principal).a;}
+  function checkRead(principal) {
+    const {a,b}=current(principal);
+    if(b.synced_revision!==a.binding_revision||b.sync_status!=="success")fail("SNAPSHOT_UNAVAILABLE");
+    return a;
+  }
   function same(principal,captured,status,scope) {
     const a=assertPrincipal(principal,scope),b=binding(a.account_id);
     if(!b||a.binding_revision!==captured.a.binding_revision||b.binding_id!==captured.b.binding_id||
@@ -290,23 +298,31 @@ function createP2Lifecycle({db,root,now,tx,assertPrincipal,assertFamily,account,
           profileId:captured.b.profile_id,fetchImpl:guarded}).loadSnapshot();
         fence();
         const next=academic.publish(generation,candidate,attemptedAt,new Date(now()).toISOString());
+        // The account DB is committed first. The central marker only enables
+        // reads after complete publication. A crash between commits requires sync again.
+        tx(()=>{fence();db.prepare("UPDATE p2_bindings SET synced_revision=?,sync_status='success' WHERE account_id=?")
+          .run(captured.a.binding_revision,id);});
         return {generation:next,syncStatus:"success"};
       }catch(error){
         fence();
         academic.recordFailure(generation,attemptedAt,error.code||"UPSTREAM_FAILED");
-        if(authRejected||error.code==="ACCOUNT_UNVERIFIED")tx(()=>{
-          fence();db.prepare("UPDATE p2_bindings SET status='reauthorization',operation_revision=operation_revision+1 WHERE account_id=?").run(id);
+        tx(()=>{
+          fence();
+          db.prepare("UPDATE p2_bindings SET synced_revision=NULL,sync_status='failed' WHERE account_id=?").run(id);
+          if(authRejected||error.code==="ACCOUNT_UNVERIFIED")
+            db.prepare("UPDATE p2_bindings SET status='reauthorization',operation_revision=operation_revision+1 WHERE account_id=?").run(id);
         });
         throw error instanceof CoreError?error:new CoreError("UPSTREAM_FAILED");
       }
     }finally{syncing.delete(id);}
   }
   async function refresh(principal) {
+    const actor=assertPrincipal(principal,"connection:manage:self");
+    if(refreshing.has(actor.account_id)||syncing.has(actor.account_id))fail("VIEW_CHANGED");
     const captured=current(principal,"connection:manage:self",true),id=captured.a.account_id;
-    if(refreshing.has(id)||syncing.has(id))fail("VIEW_CHANGED");
-    const value=secretFor(captured);
-    // Validate account storage before sending a credential operation.
+    // Validate account storage before resolving a credential.
     const dbAccount=openAccount(root,captured.a);try{require("./core-schema").verifySchema(dbAccount,bindingFor(root,captured.a));}finally{dbAccount.close();}
+    const value=secretFor(captured);
     refreshing.add(id);
     try{
       tx(()=>{
@@ -326,7 +342,7 @@ function createP2Lifecycle({db,root,now,tx,assertPrincipal,assertFamily,account,
           const revision=captured.a.binding_revision+1;
           store.replace(captured.meta,revision,{accessToken:next.accessToken,refreshToken:next.refreshToken,expiresAt:next.expiresAt});
           if(db.prepare("UPDATE accounts SET binding_revision=? WHERE account_id=? AND binding_revision=?").run(revision,id,captured.a.binding_revision).changes!==1)fail("VIEW_CHANGED");
-          db.prepare("UPDATE p2_bindings SET credential_revision=?,expires_at=?,status='connected',operation_revision=operation_revision+1 WHERE account_id=?")
+          db.prepare("UPDATE p2_bindings SET credential_revision=?,expires_at=?,status='connected',operation_revision=operation_revision+1,synced_revision=NULL,sync_status='required' WHERE account_id=?")
             .run(revision,next.expiresAt,id);
           return {connectionStatus:"connected"};
         });
@@ -352,9 +368,9 @@ function createP2Lifecycle({db,root,now,tx,assertPrincipal,assertFamily,account,
       assertPrincipal(principal,"connection:manage:self");
       cleanup(a,attempt(a.account_id));
       if(b){
-        db.prepare("UPDATE p2_bindings SET status='disconnected',credential_id=NULL,credential_revision=NULL,expires_at=NULL,operation_revision=operation_revision+1 WHERE account_id=?").run(a.account_id);
+        db.prepare("UPDATE p2_bindings SET status='disconnected',credential_id=NULL,credential_revision=NULL,expires_at=NULL,operation_revision=operation_revision+1,synced_revision=NULL,sync_status='required' WHERE account_id=?").run(a.account_id);
         if(a.binding_revision>0)db.prepare("UPDATE accounts SET binding_revision=binding_revision+1 WHERE account_id=?").run(a.account_id);
-        if(b.credential_id)store.remove(oauthMeta(a,b.credential_id,b.credential_revision));
+        if(b.credential_id)store.discard(oauthMeta(a,b.credential_id,b.credential_revision));
       }
     });
     let upstreamRevocation=b?.credential_id?"unavailable":"not_attempted";
@@ -368,6 +384,6 @@ function createP2Lifecycle({db,root,now,tx,assertPrincipal,assertFamily,account,
     assertPrincipal(principal,"connection:manage:self");
     return {connectionStatus:"disconnected",upstreamRevocation};
   }
-  return Object.freeze({installDeveloperKey,list,start,callback,resume,cancel,sync,refresh,disconnect,connectionStatus,checkRead});
+  return Object.freeze({installDeveloperKey,list,start,callback,resume,cancel,sync,refresh,disconnect,connectionStatus,syncStatus,checkRead});
 }
 module.exports={createP2Lifecycle,SCOPES,CALLBACK};

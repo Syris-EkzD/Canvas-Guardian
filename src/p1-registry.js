@@ -276,7 +276,7 @@ function openRegistry(root, { now = Date.now, monotonic = () => require("node:pe
   function connection(principal) {
     const a=assertPrincipal(principal);
     return {userId:principal.userId,accountId:a.account_id,role:principal.role,timezone:a.timezone,
-      lifecycleStatus:a.lifecycle,connectionStatus:canvas?canvas.connectionStatus(a):a.connection_status,storageStatus:a.storage_status,storageHealth:"unverified"};
+      lifecycleStatus:a.lifecycle,connectionStatus:canvas?canvas.connectionStatus(a):a.connection_status,...(canvas?{academicSyncStatus:canvas.syncStatus(a)}:{}),storageStatus:a.storage_status,storageHealth:"unverified"};
   }
   function revokeDevice(principal,deviceId) {
     if(!validId(deviceId)) fail("INVALID_REQUEST");

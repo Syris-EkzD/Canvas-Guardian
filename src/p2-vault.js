@@ -69,6 +69,12 @@ function createSecretStore(db,vault) {
     if(db.prepare("DELETE FROM p2_credentials WHERE id=? AND owner_scope=? AND type=? AND revision=?")
       .run(meta.id,meta.owner,meta.type,meta.revision).changes!==1)fail();
   }
-  return Object.freeze({get,insert,replace,remove});
+  // Disconnect/cancel must invalidate local access even if a record is
+  // absent or its metadata is damaged. Never delete a different scope.
+  function discard(meta) {
+    return db.prepare("DELETE FROM p2_credentials WHERE id=? AND owner_scope=? AND type=? AND revision=?")
+      .run(meta.id,meta.owner,meta.type,meta.revision).changes===1;
+  }
+  return Object.freeze({get,insert,replace,remove,discard});
 }
 module.exports={createVault,createSecretStore};
