@@ -340,6 +340,7 @@ test("P1-H1/H2: retained lease invalidated by rotation, expiry and revoke; Unico
   await rejectsCode(()=>r.recover("member",a.recoveryCode,"😀".repeat(14)),"UNAUTHENTICATED");
   const last=await r.login("member",long);
   const retained=r.authenticate(headers(last.accessToken));
+  f.clock.tick+=MIN;
   await r.recover("member",a.recoveryCode,"漢".repeat(64));
   throwsCode(()=>r.assertPrincipal(retained),"UNAUTHENTICATED");
   f.clock.tick+=MIN;
